@@ -1,0 +1,6 @@
+{
+  "name": "Proyecto 4 · Plataforma de Inteligencia Digital y Monitoreo Continuo",
+  "description": "Plataforma ejecutiva full-stack de inteligencia digital, monitoreo continuo de redes sociales, ingesta multicanal, indexación semántica y visualización 3D en escalera espiral.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
