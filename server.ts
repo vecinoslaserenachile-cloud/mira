@@ -16,12 +16,14 @@ import {
   acknowledgeAlertEvent,
   acknowledgeAllAlertEvents,
   addAuditLog,
+  clearApiErrorLogs,
   createAlertRule,
   createSearchTerm,
   deleteAccount,
   deleteAlertRule,
   deleteSearchTerm,
   ensureInitialized,
+  getApiErrorLogs,
   getAuditLogs,
   setSetting,
   updateAccount,
@@ -64,10 +66,12 @@ function safeCompare(a: string, b: string): boolean {
 
 const apiRouter = express.Router();
 
-// Public dashboard read endpoint (reads real DB data)
-apiRouter.get('/dashboard', async (_req: Request, res: Response) => {
+// Public dashboard read endpoint (reads real DB data, supports ?from=YYYY-MM-DD&to=YYYY-MM-DD)
+apiRouter.get('/dashboard', async (req: Request, res: Response) => {
   try {
-    const payload = await buildDashboardPayload();
+    const from = typeof req.query.from === 'string' ? req.query.from.trim() : undefined;
+    const to = typeof req.query.to === 'string' ? req.query.to.trim() : undefined;
+    const payload = await buildDashboardPayload({ from, to });
     res.json(payload);
   } catch (err) {
     console.error('Error en GET /api/dashboard:', err);
@@ -533,12 +537,19 @@ apiRouter.post('/monitoring/sync-karma', requireAnalystAuth, async (req: AuthReq
       await setSetting('karma_interval_minutes', String(Math.round(req.body.interval_minutes)));
       await startKarmaScheduler();
     }
-    const result = await runFanpageKarmaSync(req.analystRole || 'Analista', getClientIp(req));
+    const profileId = typeof req.body?.profile_id === 'string' ? req.body.profile_id.trim() : undefined;
+    const network = typeof req.body?.network === 'string' ? req.body.network.trim() : undefined;
+    const period = typeof req.body?.period === 'string' ? req.body.period.trim() : undefined;
+    const result = await runFanpageKarmaSync(
+      req.analystRole || 'Analista',
+      getClientIp(req),
+      profileId || period ? { profileId, network, period } : undefined
+    );
     await addAuditLog({
       actor_role: req.analystRole || 'Analista',
       action: 'SYNC_FANPAGE_KARMA',
       entity_type: 'sync',
-      entity_id: 'fanpage_karma',
+      entity_id: profileId || 'fanpage_karma',
       details: result.message,
       ip_address: getClientIp(req),
     });
@@ -705,6 +716,42 @@ apiRouter.get('/audit-logs', requireAnalystAuth, async (_req: AuthRequest, res: 
   } catch (err) {
     console.error('Error en GET /api/audit-logs:', err);
     res.status(500).json({ error: 'Error consultando bitácora de auditoría.' });
+  }
+});
+
+// Protected API Error Log endpoints (HTTP status & raw error diagnostics, secrets redacted)
+apiRouter.get('/error-logs', requireAnalystAuth, async (_req: AuthRequest, res: Response) => {
+  try {
+    const logs = await getApiErrorLogs(60);
+    res.json({
+      logs,
+      diagnostics: {
+        fanpage_karma_key_present: Boolean(process.env.FANPAGE_KARMA_API_KEY?.trim()),
+        fanpage_karma_profiles_present: Boolean(process.env.FANPAGE_KARMA_PROFILE_IDS?.trim()),
+        webhook_secret_present: Boolean(process.env.INGEST_WEBHOOK_SECRET?.trim()),
+      },
+    });
+  } catch (err) {
+    console.error('Error en GET /api/error-logs:', err);
+    res.status(500).json({ error: 'Error consultando log de errores de API.' });
+  }
+});
+
+apiRouter.delete('/error-logs', requireAnalystAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const cleared = await clearApiErrorLogs();
+    await addAuditLog({
+      actor_role: req.analystRole || 'Analista',
+      action: 'CLEAR_API_ERROR_LOGS',
+      entity_type: 'api_error_logs',
+      entity_id: 'all',
+      details: `Log de errores limpiado (${cleared} registros eliminados).`,
+      ip_address: getClientIp(req),
+    });
+    res.json({ cleared });
+  } catch (err) {
+    console.error('Error en DELETE /api/error-logs:', err);
+    res.status(500).json({ error: 'Error limpiando log de errores.' });
   }
 });
 

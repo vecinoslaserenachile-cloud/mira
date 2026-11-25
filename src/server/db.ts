@@ -8,6 +8,7 @@ import type {
   AlertEventRecord,
   AlertMetric,
   AlertRuleRecord,
+  ApiErrorLogRecord,
   AuditLogRecord,
   CycleLabel,
   MediaOriginType,
@@ -174,6 +175,18 @@ function getSqlite(): DatabaseSync {
         observed_value REAL NOT NULL,
         message TEXT NOT NULL,
         acknowledged INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      CREATE TABLE IF NOT EXISTS api_error_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        channel TEXT NOT NULL DEFAULT 'system',
+        endpoint TEXT NOT NULL DEFAULT '',
+        http_status INTEGER NOT NULL DEFAULT 0,
+        error_code TEXT NOT NULL DEFAULT '',
+        message TEXT NOT NULL,
+        response_body TEXT NOT NULL DEFAULT '',
+        context_info TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
     `);
@@ -1289,6 +1302,89 @@ export async function getAuditLogs(limit = 60): Promise<AuditLogRecord[]> {
     ip_address: String(r.ip_address),
     created_at: String(r.created_at),
   }));
+}
+
+export async function addApiErrorLog(input: {
+  channel: SourceChannel | 'system';
+  endpoint?: string;
+  http_status?: number;
+  error_code?: string;
+  message: string;
+  response_body?: string;
+  context_info?: string;
+}): Promise<void> {
+  try {
+    await ensureInitialized();
+    const row = {
+      channel: input.channel,
+      endpoint: (input.endpoint || '').slice(0, 400),
+      http_status: Number.isFinite(Number(input.http_status)) ? Number(input.http_status) : 0,
+      error_code: (input.error_code || '').slice(0, 80),
+      message: (input.message || 'Error de API').slice(0, 600),
+      response_body: (input.response_body || '').slice(0, 1400),
+      context_info: (input.context_info || '').slice(0, 260),
+    };
+    if (activeEngine === 'supabase') {
+      await getSupabase()!.from('api_error_logs').insert(row);
+      return;
+    }
+    const db = getSqlite();
+    db.prepare(
+      'INSERT INTO api_error_logs (channel, endpoint, http_status, error_code, message, response_body, context_info) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    ).run(row.channel, row.endpoint, row.http_status, row.error_code, row.message, row.response_body, row.context_info);
+    db.prepare('DELETE FROM api_error_logs WHERE id NOT IN (SELECT id FROM api_error_logs ORDER BY id DESC LIMIT 150)').run();
+  } catch (err) {
+    console.warn('No se pudo registrar api_error_logs:', err);
+  }
+}
+
+export async function getApiErrorLogs(limit = 50): Promise<ApiErrorLogRecord[]> {
+  await ensureInitialized();
+  if (activeEngine === 'supabase') {
+    const { data, error } = await getSupabase()!
+      .from('api_error_logs')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(limit);
+    if (error) {
+      return [];
+    }
+    return (data ?? []).map((r) => ({
+      id: Number(r.id),
+      channel: String(r.channel) as SourceChannel | 'system',
+      endpoint: String(r.endpoint || ''),
+      http_status: Number(r.http_status || 0),
+      error_code: String(r.error_code || ''),
+      message: String(r.message || ''),
+      response_body: String(r.response_body || ''),
+      context_info: String(r.context_info || ''),
+      created_at: String(r.created_at),
+    }));
+  }
+
+  const rows = getSqlite().prepare('SELECT * FROM api_error_logs ORDER BY id DESC LIMIT ?').all(limit);
+  return rows.map((r) => ({
+    id: Number(r.id),
+    channel: String(r.channel) as SourceChannel | 'system',
+    endpoint: String(r.endpoint || ''),
+    http_status: Number(r.http_status || 0),
+    error_code: String(r.error_code || ''),
+    message: String(r.message || ''),
+    response_body: String(r.response_body || ''),
+    context_info: String(r.context_info || ''),
+    created_at: String(r.created_at),
+  }));
+}
+
+export async function clearApiErrorLogs(): Promise<number> {
+  await ensureInitialized();
+  if (activeEngine === 'supabase') {
+    const { data, error } = await getSupabase()!.from('api_error_logs').delete().neq('id', 0).select('id');
+    if (error) throw new Error(error.message);
+    return (data ?? []).length;
+  }
+  const res = getSqlite().prepare('DELETE FROM api_error_logs').run();
+  return Number(res.changes);
 }
 
 export async function getSetting(key: string): Promise<string | null> {

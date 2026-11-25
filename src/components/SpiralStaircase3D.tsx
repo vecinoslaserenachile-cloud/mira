@@ -1547,8 +1547,10 @@ export function SpiralStaircase3D({
     let frameId = 0;
     let renderBusy = false;
     let renderDirty = false;
+    let inFrameUpdate = false;
     let disposed = false;
     let lastTime = performance.now();
+    let lastProj: { x: number; y: number; visible: boolean } | null | undefined = undefined;
 
     function afterDraw(cb: () => void) {
       const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -1570,7 +1572,10 @@ export function SpiralStaircase3D({
     function emitSelectedStepProjection() {
       const info = stepGroups.get(selectedAccountRef.current);
       if (!info || !container) {
-        callbacksRef.current.onStepScreenPos(null);
+        if (lastProj !== null) {
+          lastProj = null;
+          callbacksRef.current.onStepScreenPos(null);
+        }
         return;
       }
       _vec3.copy(info.anchor).add(info.group.position);
@@ -1585,9 +1590,19 @@ export function SpiralStaircase3D({
       const cw = container.clientWidth;
       const ch = container.clientHeight;
       const visible = _vec3.z >= -1 && _vec3.z <= 1;
-      const x = ((_vec3.x + 1) / 2) * cw;
-      const y = (-(_vec3.y - 1) / 2) * ch;
-      callbacksRef.current.onStepScreenPos({ x, y, visible });
+      const x = Math.round((((_vec3.x + 1) / 2) * cw) * 2) / 2;
+      const y = Math.round(((-(_vec3.y - 1) / 2) * ch) * 2) / 2;
+      if (
+        lastProj &&
+        lastProj.visible === visible &&
+        Math.abs(lastProj.x - x) < 0.5 &&
+        Math.abs(lastProj.y - y) < 0.5
+      ) {
+        return;
+      }
+      const nextProj = { x, y, visible };
+      lastProj = nextProj;
+      callbacksRef.current.onStepScreenPos(nextProj);
     }
 
     function requestRender() {
@@ -1670,7 +1685,12 @@ export function SpiralStaircase3D({
           needsMoreFrames = true;
         }
 
-        controls.update();
+        inFrameUpdate = true;
+        const controlsMoved = controls.update();
+        inFrameUpdate = false;
+        if (controlsMoved && !isSoftwareGl) {
+          needsMoreFrames = true;
+        }
         renderer.render(scene, camera);
         emitSelectedStepProjection();
 
@@ -1686,7 +1706,12 @@ export function SpiralStaircase3D({
       });
     }
 
-    controls.addEventListener('change', requestRender);
+    const onControlsChange = () => {
+      if (!inFrameUpdate) {
+        requestRender();
+      }
+    };
+    controls.addEventListener('change', onControlsChange);
 
     const raycaster = new THREE.Raycaster();
     raycaster.layers.set(1);
@@ -1769,7 +1794,9 @@ export function SpiralStaircase3D({
         .addScaledVector(_panUp, dy * distScale);
       camera.position.add(_moveDelta);
       controls.target.add(_moveDelta);
+      inFrameUpdate = true;
       controls.update();
+      inFrameUpdate = false;
       requestRender();
     };
 
@@ -1779,7 +1806,9 @@ export function SpiralStaircase3D({
       const nextLen = THREE.MathUtils.clamp(_moveDelta.length() * factor, controls.minDistance, controls.maxDistance);
       _moveDelta.setLength(nextLen);
       camera.position.copy(controls.target).add(_moveDelta);
+      inFrameUpdate = true;
       controls.update();
+      inFrameUpdate = false;
       requestRender();
     };
 
@@ -1808,7 +1837,9 @@ export function SpiralStaircase3D({
           TWO: THREE.TOUCH.DOLLY_PAN,
         };
       }
+      inFrameUpdate = true;
       controls.update();
+      inFrameUpdate = false;
       requestRender();
     };
 
@@ -1839,6 +1870,7 @@ export function SpiralStaircase3D({
       renderer.domElement.removeEventListener('pointermove', onPointerMove);
       renderer.domElement.removeEventListener('click', onClick);
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
+      controls.removeEventListener('change', onControlsChange);
       controls.dispose();
       disposables.forEach((d) => d.dispose());
       renderer.dispose();

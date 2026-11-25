@@ -124,11 +124,24 @@ create table if not exists public.alert_events (
   created_at timestamptz not null default now()
 );
 
+create table if not exists public.api_error_logs (
+  id bigserial primary key,
+  channel text not null default 'system',
+  endpoint text not null default '',
+  http_status integer not null default 0,
+  error_code text not null default '',
+  message text not null,
+  response_body text not null default '',
+  context_info text not null default '',
+  created_at timestamptz not null default now()
+);
+
 create index if not exists idx_snapshots_account on public.snapshots(account_id, cycle_label, week_index);
 create index if not exists idx_posts_account on public.posts(account_id, published_at);
 create index if not exists idx_term_matches_term on public.term_matches(term_id);
 create index if not exists idx_audit_logs_created on public.audit_logs(created_at desc);
 create index if not exists idx_alert_events_ack on public.alert_events(acknowledged, created_at desc);
+create index if not exists idx_api_error_logs_created on public.api_error_logs(created_at desc);
 
 -- Habilitar RLS (el servidor Express opera con SERVICE_ROLE_KEY)
 alter table public.accounts enable row level security;
@@ -141,5 +154,6 @@ alter table public.audit_logs enable row level security;
 alter table public.app_settings enable row level security;
 alter table public.alert_rules enable row level security;
 alter table public.alert_events enable row level security;
+alter table public.api_error_logs enable row level security;
 
 alter table public.accounts add column if not exists feed_url text not null default '';

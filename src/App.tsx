@@ -3,11 +3,13 @@ import {
   ArrowDownUp,
   Bell,
   BellRing,
+  Calendar,
   Database,
   Download,
   FileText,
   LayoutGrid,
   Lock,
+  RotateCcw,
   Rows3,
   Search,
   SlidersHorizontal,
@@ -120,9 +122,57 @@ export default function App() {
   const [stepScreenPos, setStepScreenPos] = useState<{ x: number; y: number; visible: boolean } | null>(null);
   const [beamCoords, setBeamCoords] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
 
+  const handleStepScreenPos = useCallback((next: { x: number; y: number; visible: boolean } | null) => {
+    setStepScreenPos((prev) => {
+      if (prev === null && next === null) return prev;
+      if (
+        prev &&
+        next &&
+        prev.visible === next.visible &&
+        Math.abs(prev.x - next.x) < 0.5 &&
+        Math.abs(prev.y - next.y) < 0.5
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, []);
+
+  // Prominent PERIODO date-range selector state
+  type PeriodPreset = 'all' | '7d' | '14d' | '28d' | '90d' | '365d' | 'custom';
+  const [periodPreset, setPeriodPreset] = useState<PeriodPreset>('all');
+  const [periodFrom, setPeriodFrom] = useState<string>('');
+  const [periodTo, setPeriodTo] = useState<string>('');
+
+  const applyPeriodPreset = (preset: PeriodPreset) => {
+    setPeriodPreset(preset);
+    if (preset === 'all') {
+      setPeriodFrom('');
+      setPeriodTo('');
+      return;
+    }
+    const daysMap: Record<Exclude<PeriodPreset, 'all' | 'custom'>, number> = {
+      '7d': 7,
+      '14d': 14,
+      '28d': 28,
+      '90d': 90,
+      '365d': 365,
+    };
+    const days = daysMap[preset as Exclude<PeriodPreset, 'all' | 'custom'>];
+    const endIso = payload?.period?.max_date || new Date().toISOString().slice(0, 10);
+    const endDate = new Date(`${endIso}T12:00:00Z`);
+    const startDate = new Date(endDate.getTime() - (days - 1) * 86400 * 1000);
+    setPeriodFrom(startDate.toISOString().slice(0, 10));
+    setPeriodTo(endIso);
+  };
+
   const fetchDashboard = useCallback(async () => {
     try {
-      const resp = await fetch(apiUrl('/api/dashboard'));
+      const params = new URLSearchParams();
+      if (periodFrom) params.set('from', periodFrom);
+      if (periodTo) params.set('to', periodTo);
+      const qs = params.toString();
+      const resp = await fetch(apiUrl(`/api/dashboard${qs ? `?${qs}` : ''}`));
       if (!resp.ok) throw new Error('Error consultando API del tablero.');
       const data = (await resp.json()) as DashboardPayload;
       setPayload(data);
@@ -139,7 +189,7 @@ export default function App() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [periodFrom, periodTo]);
 
   useEffect(() => {
     void fetchDashboard();
@@ -148,14 +198,14 @@ export default function App() {
   // Compute SVG trace beam coordinates from selected bottom card -> 3D projected step
   const recomputeBeam = useCallback(() => {
     if (activeSheet !== 2 || !stepScreenPos || !stepScreenPos.visible) {
-      setBeamCoords(null);
+      setBeamCoords((prev) => (prev === null ? prev : null));
       return;
     }
     const wrapper = lamina2Ref.current;
     const stage = stage3DWrapRef.current;
     const cardEl = cardRefs.current.get(selectedAccountId);
     if (!wrapper || !stage || !cardEl) {
-      setBeamCoords(null);
+      setBeamCoords((prev) => (prev === null ? prev : null));
       return;
     }
 
@@ -168,7 +218,18 @@ export default function App() {
     const x2 = sRect.left - wRect.left + stepScreenPos.x;
     const y2 = sRect.top - wRect.top + stepScreenPos.y;
 
-    setBeamCoords({ x1, y1, x2, y2 });
+    setBeamCoords((prev) => {
+      if (
+        prev &&
+        Math.abs(prev.x1 - x1) < 0.5 &&
+        Math.abs(prev.y1 - y1) < 0.5 &&
+        Math.abs(prev.x2 - x2) < 0.5 &&
+        Math.abs(prev.y2 - y2) < 0.5
+      ) {
+        return prev;
+      }
+      return { x1, y1, x2, y2 };
+    });
   }, [activeSheet, stepScreenPos, selectedAccountId]);
 
   useEffect(() => {
@@ -537,6 +598,131 @@ export default function App() {
           )}
         </div>
 
+        {/* Large, High-Visibility PERIODO Date Range Selector Bar */}
+        {payload && (
+          <section
+            aria-label="Selector de fechas PERIODO"
+            className="rounded-2xl bg-gradient-to-r from-[#0D162B] via-[#101D38] to-[#0D162B] border-2 border-cyan-400/40 px-4 sm:px-6 py-4 shadow-lg shadow-cyan-950/20"
+          >
+            <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-4">
+              {/* Left: Bold PERIODO Title & Active Window Summary */}
+              <div className="flex items-center gap-3.5 shrink-0">
+                <div className="w-11 h-11 rounded-xl bg-cyan-400/15 border border-cyan-400/45 flex items-center justify-center text-cyan-300 shrink-0">
+                  <Calendar className="w-5 h-5" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm sm:text-base font-extrabold tracking-wider text-cyan-300 uppercase">
+                      PERÍODO
+                    </span>
+                    <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-[#070D1B] border border-slate-700 text-slate-300">
+                      {payload.period?.is_filtered
+                        ? `${payload.global_kpis.total_posts} pub. en rango`
+                        : 'Ciclo completo'}
+                    </span>
+                  </div>
+                  <p className="text-xs sm:text-sm font-medium text-white mt-0.5">
+                    {periodFrom || periodTo ? (
+                      <>
+                        Del{' '}
+                        <span className="font-mono text-cyan-200">
+                          {periodFrom || payload.period?.min_date || 'inicio'}
+                        </span>{' '}
+                        al{' '}
+                        <span className="font-mono text-cyan-200">
+                          {periodTo || payload.period?.max_date || 'hoy'}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        Todo el historial disponible
+                        {payload.period?.min_date && payload.period?.max_date
+                          ? ` (${payload.period.min_date} → ${payload.period.max_date})`
+                          : ''}
+                      </>
+                    )}
+                  </p>
+                </div>
+              </div>
+
+              {/* Center: Large Quick-Preset Buttons */}
+              <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Rangos rápidos de período">
+                {(
+                  [
+                    { id: 'all', label: 'Todo' },
+                    { id: '7d', label: '7 días' },
+                    { id: '14d', label: '14 días' },
+                    { id: '28d', label: '28 días' },
+                    { id: '90d', label: '90 días' },
+                    { id: '365d', label: '1 año' },
+                  ] as const
+                ).map((item) => {
+                  const active = periodPreset === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => applyPeriodPreset(item.id)}
+                      aria-pressed={active}
+                      className={`px-3.5 py-2 rounded-lg text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        active
+                          ? 'bg-cyan-400 text-[#070D1B] shadow-sm'
+                          : 'bg-[#070D1B] border border-slate-700 text-slate-200 hover:border-cyan-400/60 hover:text-white'
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Right: Large Desde / Hasta Native Date Pickers */}
+              <div className="flex flex-wrap items-center gap-2.5">
+                <label className="flex items-center gap-2 bg-[#070D1B] border border-slate-600 focus-within:border-cyan-400 rounded-xl px-3 py-2">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Desde</span>
+                  <input
+                    type="date"
+                    aria-label="Fecha desde"
+                    value={periodFrom}
+                    max={periodTo || undefined}
+                    onChange={(e) => {
+                      setPeriodPreset('custom');
+                      setPeriodFrom(e.target.value);
+                    }}
+                    className="bg-transparent text-sm font-mono font-semibold text-white focus:outline-none [color-scheme:dark] cursor-pointer"
+                  />
+                </label>
+
+                <label className="flex items-center gap-2 bg-[#070D1B] border border-slate-600 focus-within:border-cyan-400 rounded-xl px-3 py-2">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Hasta</span>
+                  <input
+                    type="date"
+                    aria-label="Fecha hasta"
+                    value={periodTo}
+                    min={periodFrom || undefined}
+                    onChange={(e) => {
+                      setPeriodPreset('custom');
+                      setPeriodTo(e.target.value);
+                    }}
+                    className="bg-transparent text-sm font-mono font-semibold text-white focus:outline-none [color-scheme:dark] cursor-pointer"
+                  />
+                </label>
+
+                {(periodFrom || periodTo || periodPreset !== 'all') && (
+                  <button
+                    type="button"
+                    onClick={() => applyPeriodPreset('all')}
+                    className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl bg-amber-400/15 border border-amber-400/45 text-amber-200 hover:bg-amber-400/25 text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Limpiar
+                  </button>
+                )}
+              </div>
+            </div>
+          </section>
+        )}
+
         {loading ? (
           <div className="grid grid-cols-1 md:grid-cols-4 gap-4 py-8">
             {[1, 2, 3, 4].map((i) => (
@@ -873,7 +1059,7 @@ export default function App() {
                       hoveredAccountId={hoveredAccountId}
                       onSelectAccount={handleSelectActorFromCard}
                       onHoverAccount={setHoveredAccountId}
-                      onStepScreenPos={setStepScreenPos}
+                      onStepScreenPos={handleStepScreenPos}
                       pulseNonce={pulseNonce}
                     />
                   </div>
@@ -1641,6 +1827,7 @@ export default function App() {
               setAuthRole(null);
             }}
             onRefreshDashboard={fetchDashboard}
+            activePeriod={periodFrom && periodTo ? `${periodFrom}_${periodTo}` : undefined}
           />
           <AnalyticsCopilotDrawer
             open={copilotOpen}

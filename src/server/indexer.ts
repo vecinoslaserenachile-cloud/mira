@@ -135,13 +135,21 @@ export async function reindexAllPosts(): Promise<{
   };
 }
 
-export async function buildDashboardPayload(): Promise<DashboardPayload> {
+function isIsoDate(val?: string): val is string {
+  return typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val.trim());
+}
+
+export async function buildDashboardPayload(range?: { from?: string; to?: string }): Promise<DashboardPayload> {
+  const fromDate = isIsoDate(range?.from) ? range!.from!.trim() : null;
+  const toDate = isIsoDate(range?.to) ? range!.to!.trim() : null;
+  const isFiltered = Boolean(fromDate || toDate);
+
   const [
     accounts,
-    snapshots,
-    posts,
+    allSnapshots,
+    allPosts,
     terms,
-    matches,
+    allMatches,
     syncRuns,
     lastIndexedAt,
     lastKarmaSyncAt,
@@ -167,10 +175,32 @@ export async function buildDashboardPayload(): Promise<DashboardPayload> {
   ]);
 
   // If term_matches is empty while active terms exist, perform initial indexing automatically
-  if (matches.length === 0 && terms.some((t) => t.is_active) && posts.length > 0) {
+  if (allMatches.length === 0 && terms.some((t) => t.is_active) && allPosts.length > 0) {
     await reindexAllPosts();
-    return buildDashboardPayload();
+    return buildDashboardPayload(range);
   }
+
+  const allDates = [
+    ...allPosts.map((p) => p.published_at.slice(0, 10)),
+    ...allSnapshots.map((s) => s.snapshot_date.slice(0, 10)),
+  ]
+    .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+    .sort();
+  const minDate = allDates[0] ?? null;
+  const maxDate = allDates[allDates.length - 1] ?? null;
+
+  const inRange = (isoDate: string): boolean => {
+    if (!isFiltered) return true;
+    const d = isoDate.slice(0, 10);
+    if (fromDate && d < fromDate) return false;
+    if (toDate && d > toDate) return false;
+    return true;
+  };
+
+  const posts = isFiltered ? allPosts.filter((p) => inRange(p.published_at)) : allPosts;
+  const filteredPostIds = isFiltered ? new Set(posts.map((p) => p.post_id)) : null;
+  const matches = filteredPostIds ? allMatches.filter((m) => filteredPostIds.has(m.post_id)) : allMatches;
+  const snapshots = isFiltered ? allSnapshots.filter((s) => inRange(s.snapshot_date)) : allSnapshots;
 
   const accountById = new Map<number, AccountRecord>();
   for (const a of accounts) accountById.set(a.id, a);
@@ -194,18 +224,44 @@ export async function buildDashboardPayload(): Promise<DashboardPayload> {
       };
     });
 
-    const latestWeek = weekly_series[3];
-    const latest_er = latestWeek.actual_er;
-    const prev_er = latestWeek.anterior_er;
+    const latestActSnap = [...accSnaps]
+      .filter((s) => s.cycle_label === 'actual')
+      .sort((a, b) => a.snapshot_date.localeCompare(b.snapshot_date) || a.week_index - b.week_index)
+      .pop();
+    const latestPrevSnap = [...accSnaps]
+      .filter((s) => s.cycle_label === 'anterior')
+      .sort((a, b) => a.snapshot_date.localeCompare(b.snapshot_date) || a.week_index - b.week_index)
+      .pop();
+
+    let latest_er = weekly_series[3].actual_er;
+    let prev_er = weekly_series[3].anterior_er;
+    let latest_ppi = weekly_series[3].actual_ppi;
+    let prev_ppi = weekly_series[3].anterior_ppi;
+
+    if (isFiltered) {
+      if (latestActSnap) {
+        latest_er = latestActSnap.er_percent;
+        latest_ppi = latestActSnap.ppi_score;
+      } else if (accPosts.length > 0) {
+        latest_er = Number((accPosts.reduce((s, p) => s + p.er_percent, 0) / accPosts.length).toFixed(2));
+        latest_ppi = Number(Math.min(99, latest_er * 18.2 + 12).toFixed(1));
+      } else if (latestPrevSnap) {
+        latest_er = latestPrevSnap.er_percent;
+        latest_ppi = latestPrevSnap.ppi_score;
+      } else {
+        latest_er = 0;
+        latest_ppi = 0;
+      }
+      prev_er = latestPrevSnap ? latestPrevSnap.er_percent : 0;
+      prev_ppi = latestPrevSnap ? latestPrevSnap.ppi_score : 0;
+    }
+
     const er_delta_pts = Number((latest_er - prev_er).toFixed(2));
     const er_delta_pct = prev_er > 0 ? Number((((latest_er - prev_er) / prev_er) * 100).toFixed(1)) : 0;
-
-    const latest_ppi = latestWeek.actual_ppi;
-    const prev_ppi = latestWeek.anterior_ppi;
     const ppi_delta_pts = Number((latest_ppi - prev_ppi).toFixed(1));
 
-    const total_likes = accPosts.reduce((sum, p) => sum + p.likes, 0) || accSnaps.filter((s) => s.cycle_label === 'actual').reduce((sum, s) => sum + s.likes, 0);
-    const total_comments = accPosts.reduce((sum, p) => sum + p.comments, 0) || accSnaps.filter((s) => s.cycle_label === 'actual').reduce((sum, s) => sum + s.comments, 0);
+    const total_likes = accPosts.reduce((sum, p) => sum + p.likes, 0) || (isFiltered ? 0 : accSnaps.filter((s) => s.cycle_label === 'actual').reduce((sum, s) => sum + s.likes, 0));
+    const total_comments = accPosts.reduce((sum, p) => sum + p.comments, 0) || (isFiltered ? 0 : accSnaps.filter((s) => s.cycle_label === 'actual').reduce((sum, s) => sum + s.comments, 0));
 
     const formats: PostFormat[] = ['Reel', 'Video', 'Carrusel', 'Imagen'];
     const format_breakdown = formats.map((fmt) => {
@@ -322,6 +378,14 @@ export async function buildDashboardPayload(): Promise<DashboardPayload> {
       .sort((a, b) => b.published_at.localeCompare(a.published_at))
       .slice(0, 6);
 
+    const matchedErSum = tMatches.reduce((sum, m) => sum + (postById.get(m.post_id)?.er_percent ?? 0), 0);
+    const computedMentionCount = isFiltered ? tMatches.length : term.mention_count;
+    const computedAvgEr = isFiltered
+      ? tMatches.length > 0
+        ? Number((matchedErSum / tMatches.length).toFixed(2))
+        : 0
+      : term.avg_er;
+
     return {
       term_id: term.id,
       term: term.term,
@@ -329,8 +393,8 @@ export async function buildDashboardPayload(): Promise<DashboardPayload> {
       term_type: term.term_type,
       aliases: term.aliases,
       is_active: term.is_active,
-      mention_count: term.mention_count,
-      avg_er: term.avg_er,
+      mention_count: computedMentionCount,
+      avg_er: computedAvgEr,
       trend_delta: term.trend_delta,
       leading_actors,
       recent_posts,
@@ -467,6 +531,13 @@ export async function buildDashboardPayload(): Promise<DashboardPayload> {
 
   return {
     storage_engine: getStorageEngine(),
+    period: {
+      from: fromDate,
+      to: toDate,
+      min_date: minDate,
+      max_date: maxDate,
+      is_filtered: isFiltered,
+    },
     accounts: rankedAccounts,
     global_kpis: {
       total_accounts: rankedAccounts.length,

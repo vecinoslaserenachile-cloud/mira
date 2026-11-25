@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Bell,
   BellRing,
   Check,
@@ -29,6 +30,7 @@ import type {
   AccountRecord,
   AlertCondition,
   AlertMetric,
+  ApiErrorLogRecord,
   AuditLogRecord,
   DashboardPayload,
   TermMatchSummary,
@@ -37,7 +39,7 @@ import type {
 import { apiUrl, getNetworkBadgeStyle, NETWORK_OPTIONS } from '../utils/api.ts';
 import { IndicatorTooltip } from './IndicatorTooltip.tsx';
 
-export type ConsoleTabId = 'terms' | 'accounts' | 'ingest' | 'alerts' | 'deploy' | 'audit';
+export type ConsoleTabId = 'terms' | 'accounts' | 'ingest' | 'alerts' | 'deploy' | 'audit' | 'errors';
 
 interface TermsAndIngestDrawerProps {
   open: boolean;
@@ -49,6 +51,7 @@ interface TermsAndIngestDrawerProps {
   onAuthSuccess: (token: string, role: string) => void;
   onLogout: () => void;
   onRefreshDashboard: () => Promise<void>;
+  activePeriod?: string;
 }
 
 const CLUSTERS = [
@@ -90,6 +93,7 @@ export function TermsAndIngestDrawer({
   onAuthSuccess,
   onLogout,
   onRefreshDashboard,
+  activePeriod,
 }: TermsAndIngestDrawerProps) {
   const [activeTab, setActiveTab] = useState<ConsoleTabId>(initialTab);
   const [authStatus, setAuthStatus] = useState<{ env_configured: boolean; needs_initial_claim: boolean } | null>(null);
@@ -146,6 +150,17 @@ export function TermsAndIngestDrawer({
   const [auditLogs, setAuditLogs] = useState<AuditLogRecord[]>([]);
   const [auditLoading, setAuditLoading] = useState(false);
 
+  // API Error logs & Fanpage Karma diagnostic tester
+  const [errorLogs, setErrorLogs] = useState<ApiErrorLogRecord[]>([]);
+  const [errorLoading, setErrorLoading] = useState(false);
+  const [karmaDiag, setKarmaDiag] = useState<{
+    fanpage_karma_key_present: boolean;
+    fanpage_karma_profiles_present: boolean;
+    webhook_secret_present: boolean;
+  } | null>(null);
+  const [karmaTestProfile, setKarmaTestProfile] = useState('5978667527192576');
+  const [karmaTestNetwork, setKarmaTestNetwork] = useState('facebook');
+
   // Alert rules state
   const [alertAccountId, setAlertAccountId] = useState<number>(payload.accounts[0]?.id ?? 0);
   const [alertMetric, setAlertMetric] = useState<AlertMetric>('ER');
@@ -172,6 +187,23 @@ export function TermsAndIngestDrawer({
       .catch(() => {});
   }, [open]);
 
+  const fetchErrorLogs = async () => {
+    if (!authToken) return;
+    setErrorLoading(true);
+    try {
+      const resp = await fetch(apiUrl('/api/error-logs'), {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const d = await resp.json();
+      setErrorLogs(Array.isArray(d.logs) ? d.logs : []);
+      if (d.diagnostics) setKarmaDiag(d.diagnostics);
+    } catch {
+      // ignore transient network failure
+    } finally {
+      setErrorLoading(false);
+    }
+  };
+
   useEffect(() => {
     if (open && activeTab === 'audit' && authToken) {
       setAuditLoading(true);
@@ -184,9 +216,17 @@ export function TermsAndIngestDrawer({
   }, [open, activeTab, authToken]);
 
   useEffect(() => {
+    if (open && authToken && (activeTab === 'errors' || activeTab === 'ingest')) {
+      void fetchErrorLogs();
+    }
+  }, [open, activeTab, authToken]);
+
+  useEffect(() => {
     if (selectedTermDetail) {
       const updated = payload.terms.find((t) => t.term_id === selectedTermDetail.term_id);
-      if (updated) setSelectedTermDetail(updated);
+      if (updated && updated !== selectedTermDetail) {
+        setSelectedTermDetail(updated);
+      }
     } else if (payload.terms[0]) {
       setSelectedTermDetail(payload.terms[0]);
     }
@@ -526,7 +566,7 @@ export function TermsAndIngestDrawer({
     }
   };
 
-  const handleKarmaSync = async () => {
+  const handleKarmaSync = async (overrideProfileId?: string, overrideNetwork?: string) => {
     if (!authToken) return;
     setIngestBusy(true);
     setIngestFeedback('');
@@ -534,13 +574,32 @@ export function TermsAndIngestDrawer({
       const resp = await fetch(apiUrl('/api/monitoring/sync-karma'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
-        body: JSON.stringify({ interval_minutes: karmaInterval }),
+        body: JSON.stringify({
+          interval_minutes: karmaInterval,
+          profile_id: overrideProfileId?.trim() || undefined,
+          network: overrideNetwork?.trim() || undefined,
+          period: activePeriod || undefined,
+        }),
       });
       const data = await resp.json();
       setIngestFeedback(data.message || 'Sincronización finalizada.');
-      await onRefreshDashboard();
+      await Promise.all([onRefreshDashboard(), fetchErrorLogs()]);
     } finally {
       setIngestBusy(false);
+    }
+  };
+
+  const handleClearErrorLogs = async () => {
+    if (!authToken) return;
+    setErrorLoading(true);
+    try {
+      await fetch(apiUrl('/api/error-logs'), {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      await fetchErrorLogs();
+    } finally {
+      setErrorLoading(false);
     }
   };
 
@@ -561,7 +620,7 @@ export function TermsAndIngestDrawer({
       });
       const data = await resp.json();
       setIngestFeedback(data.message || data.error || 'Consulta de fuentes gratuitas completada.');
-      await onRefreshDashboard();
+      await Promise.all([onRefreshDashboard(), fetchErrorLogs()]);
     } catch {
       setIngestFeedback('Error conectando con las fuentes abiertas.');
     } finally {
@@ -821,6 +880,20 @@ export function TermsAndIngestDrawer({
             }`}
           >
             Bitácora
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('errors')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+              activeTab === 'errors'
+                ? 'bg-rose-500/15 text-rose-300 border border-rose-500/40'
+                : errorLogs.length > 0
+                  ? 'text-rose-300 hover:text-white'
+                  : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            <AlertTriangle className="w-3.5 h-3.5" />
+            Log de Errores{errorLogs.length > 0 ? ` (${errorLogs.length})` : ''}
           </button>
         </div>
 
@@ -1495,15 +1568,15 @@ export function TermsAndIngestDrawer({
                       Sincronizar Fuentes Abiertas ($0)
                     </button>
 
-                    <details className="rounded-lg bg-[#0D162B] border border-slate-800 p-2.5 text-[11px] text-slate-400">
+                    <details open={payload.sync_status.fanpage_karma_configured} className="rounded-lg bg-[#0D162B] border border-slate-800 p-2.5 text-[11px] text-slate-400">
                       <summary className="cursor-pointer text-slate-300 font-medium">
-                        ¿Cuentas con plan pago de Fanpage Karma? (Opcional)
+                        Fanpage Karma API ({payload.sync_status.fanpage_karma_configured ? 'Clave detectada en Secrets' : 'Opcional'})
                       </summary>
                       <div className="mt-2.5 space-y-2">
                         <div className="flex justify-between">
                           <span>Estado API:</span>
-                          <span className={payload.sync_status.fanpage_karma_configured ? 'text-emerald-400' : 'text-slate-400'}>
-                            {payload.sync_status.fanpage_karma_configured ? 'Configurada' : 'Opcional (plan Free usa Canal 3)'}
+                          <span className={payload.sync_status.fanpage_karma_configured ? 'text-emerald-400 font-semibold' : 'text-slate-400'}>
+                            {payload.sync_status.fanpage_karma_configured ? 'Configurada en Secrets' : 'Opcional (plan Free usa Canal 3)'}
                           </span>
                         </div>
                         <input
@@ -1514,14 +1587,23 @@ export function TermsAndIngestDrawer({
                           onChange={(e) => setKarmaInterval(Number(e.target.value))}
                           className="w-full rounded bg-[#070D1B] border border-slate-700 px-2 py-1 text-xs text-white font-mono"
                         />
-                        <button
-                          type="button"
-                          disabled={ingestBusy}
-                          onClick={handleKarmaSync}
-                          className="w-full py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs cursor-pointer"
-                        >
-                          Probar API Fanpage Karma
-                        </button>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={ingestBusy}
+                            onClick={() => handleKarmaSync()}
+                            className="flex-1 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs cursor-pointer"
+                          >
+                            Probar API Fanpage Karma
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setActiveTab('errors')}
+                            className="px-2.5 py-1.5 rounded bg-rose-500/15 border border-rose-500/35 text-rose-200 text-xs hover:bg-rose-500/25 cursor-pointer whitespace-nowrap"
+                          >
+                            Log de Errores{errorLogs.length > 0 ? ` (${errorLogs.length})` : ''}
+                          </button>
+                        </div>
                       </div>
                     </details>
                   </div>
@@ -2029,7 +2111,7 @@ export function TermsAndIngestDrawer({
                 </div>
               </div>
             </div>
-          ) : (
+          ) : activeTab === 'audit' ? (
             /* Audit Log Tab */
             <div className="rounded-xl bg-[#070D1B] border border-slate-800 overflow-hidden">
               <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
@@ -2068,6 +2150,177 @@ export function TermsAndIngestDrawer({
                   </table>
                 </div>
               )}
+            </div>
+          ) : (
+            /* API Error Log Tab */
+            <div className="space-y-4">
+              {/* Diagnostic Control Panel */}
+              <div className="rounded-xl bg-[#070D1B] border border-slate-800 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                      <AlertTriangle className="w-4 h-4 text-rose-400" />
+                      Log de Errores y Diagnóstico de APIs (HTTP Status)
+                    </h3>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Muestra los códigos de estado HTTP y respuestas crudas devueltas por Fanpage Karma o fuentes externas (con tokens ocultos por seguridad).
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+                    <span
+                      className={`px-2.5 py-1 rounded border ${
+                        (karmaDiag?.fanpage_karma_key_present ?? payload.sync_status.fanpage_karma_configured)
+                          ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-300'
+                          : 'bg-rose-500/10 border-rose-500/40 text-rose-300'
+                      }`}
+                    >
+                      FANPAGE_KARMA_API_KEY:{' '}
+                      {(karmaDiag?.fanpage_karma_key_present ?? payload.sync_status.fanpage_karma_configured)
+                        ? 'ACTIVA EN SECRETS'
+                        : 'AUSENTE'}
+                    </span>
+                    <span className="px-2.5 py-1 rounded border border-slate-700 bg-[#0D162B] text-slate-300">
+                      PERFILES ENV: {karmaDiag?.fanpage_karma_profiles_present ? 'DEFINIDOS' : 'AUTO (CUENTAS BD)'}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Live Single-Profile / Account Test Bar */}
+                <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-end gap-2.5">
+                  <div className="w-36">
+                    <label className="block text-[10px] text-slate-400 mb-1">Red Fanpage Karma</label>
+                    <select
+                      value={karmaTestNetwork}
+                      onChange={(e) => setKarmaTestNetwork(e.target.value)}
+                      className="w-full rounded-lg bg-[#0D162B] border border-slate-700 px-2.5 py-1.5 text-xs text-white"
+                    >
+                      <option value="facebook">facebook</option>
+                      <option value="instagram">instagram</option>
+                      <option value="youtube">youtube</option>
+                      <option value="twitter">twitter</option>
+                      <option value="tiktok">tiktok</option>
+                      <option value="linkedin">linkedin</option>
+                    </select>
+                  </div>
+                  <div className="flex-1 min-w-[200px]">
+                    <label className="block text-[10px] text-slate-400 mb-1">
+                      ID de perfil / página o @usuario a probar (ej. 5978667527192576)
+                    </label>
+                    <input
+                      type="text"
+                      value={karmaTestProfile}
+                      onChange={(e) => setKarmaTestProfile(e.target.value)}
+                      placeholder="5978667527192576 o miradiols"
+                      className="w-full rounded-lg bg-[#0D162B] border border-slate-700 px-3 py-1.5 text-xs text-white font-mono"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    disabled={ingestBusy || !karmaTestProfile.trim()}
+                    onClick={() => handleKarmaSync(karmaTestProfile, karmaTestNetwork)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-400 text-[#070D1B] text-xs font-bold hover:bg-cyan-300 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    Probar ID / Perfil
+                  </button>
+                  <button
+                    type="button"
+                    disabled={ingestBusy}
+                    onClick={() => handleKarmaSync()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0D162B] border border-slate-700 text-xs text-slate-200 hover:border-cyan-400 cursor-pointer whitespace-nowrap"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${ingestBusy ? 'animate-spin' : ''}`} />
+                    Probar Todas las Cuentas
+                  </button>
+                  <button
+                    type="button"
+                    disabled={errorLoading}
+                    onClick={() => fetchErrorLogs()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0D162B] border border-slate-700 text-xs text-slate-300 hover:text-white cursor-pointer"
+                  >
+                    Recargar Log
+                  </button>
+                  {errorLogs.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={errorLoading}
+                      onClick={handleClearErrorLogs}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-500/10 border border-rose-500/35 text-xs text-rose-300 hover:bg-rose-500/20 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Limpiar
+                    </button>
+                  )}
+                </div>
+
+                {ingestFeedback && (
+                  <div className="rounded-lg bg-[#0D162B] border border-cyan-500/30 px-3 py-2 text-xs text-cyan-200">
+                    {ingestFeedback}
+                  </div>
+                )}
+              </div>
+
+              {/* Error Records List */}
+              <div className="rounded-xl bg-[#070D1B] border border-slate-800 overflow-hidden">
+                <div className="px-4 py-3 border-b border-slate-800 flex items-center justify-between">
+                  <h4 className="text-xs font-semibold text-white">Últimas Respuestas de Error Registradas</h4>
+                  <span className="text-xs font-mono text-slate-400">{errorLogs.length} registros</span>
+                </div>
+
+                {errorLoading ? (
+                  <div className="p-6 text-xs text-slate-400">Cargando log de errores...</div>
+                ) : errorLogs.length === 0 ? (
+                  <div className="p-6 text-xs text-slate-400">
+                    No hay errores de API registrados aún. Pulsa <strong>Probar ID / Perfil</strong> o{' '}
+                    <strong>Probar Todas las Cuentas</strong> arriba para capturar el código HTTP exacto de Fanpage Karma.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-slate-800/70">
+                    {errorLogs.map((err) => {
+                      const statusBadge =
+                        err.http_status >= 500
+                          ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                          : err.http_status >= 400
+                            ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                            : 'bg-slate-700/40 text-slate-300 border-slate-600';
+                      return (
+                        <div key={err.id} className="p-4 space-y-2 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className={`px-2 py-0.5 rounded border font-mono text-[11px] font-bold ${statusBadge}`}>
+                                {err.http_status > 0 ? `HTTP ${err.http_status}` : err.error_code || 'RED/ENV'}
+                              </span>
+                              <span className="px-2 py-0.5 rounded bg-[#0D162B] border border-slate-700 font-mono text-[11px] text-cyan-300">
+                                {err.channel}
+                              </span>
+                              {err.context_info && (
+                                <span className="text-[11px] text-slate-300 font-medium">{err.context_info}</span>
+                              )}
+                            </div>
+                            <span className="text-[11px] font-mono text-slate-400">
+                              {new Date(err.created_at).toLocaleString('es-419')}
+                            </span>
+                          </div>
+
+                          <p className="text-slate-200 leading-relaxed">{err.message}</p>
+
+                          {err.endpoint && (
+                            <div className="text-[11px] font-mono text-slate-400 break-all">
+                              Endpoint: <span className="text-slate-300">{err.endpoint}</span>
+                            </div>
+                          )}
+
+                          {err.response_body && (
+                            <pre className="rounded-lg bg-[#0D162B] border border-slate-800 p-2.5 text-[11px] font-mono text-rose-200 overflow-x-auto whitespace-pre-wrap break-all">
+                              {err.response_body}
+                            </pre>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>

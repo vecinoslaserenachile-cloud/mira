@@ -231,8 +231,27 @@ export interface AlertEventRecord {
   created_at: string;
 }
 
+export interface ApiErrorLogRecord {
+  id: number;
+  channel: SourceChannel | 'system';
+  endpoint: string;
+  http_status: number;
+  error_code: string;
+  message: string;
+  response_body: string;
+  context_info: string;
+  created_at: string;
+}
+
 export interface DashboardPayload {
   storage_engine: 'supabase' | 'sqlite_local';
+  period: {
+    from: string | null;
+    to: string | null;
+    min_date: string | null;
+    max_date: string | null;
+    is_filtered: boolean;
+  };
   accounts: RankedAccount[];
   global_kpis: {
     total_accounts: number;

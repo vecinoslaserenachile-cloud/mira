@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import net from 'node:net';
 import type { MediaOriginType, PostFormat, SentimentType } from '../types/intel.ts';
-import { addSyncRun, getAllAccounts, getAllSearchTerms, getSetting, setSetting } from './db.ts';
+import { addApiErrorLog, addSyncRun, getAllAccounts, getAllSearchTerms, getSetting, setSetting } from './db.ts';
 import { processNormalizedIngest, type NormalizedIngestPayload } from './ingestion.ts';
 
 const MAX_FEED_BYTES = 1_500_000;
@@ -151,7 +151,11 @@ async function fetchLimitedText(url: URL): Promise<string> {
   });
 
   if (!resp.ok) {
-    throw new Error(`El feed público respondió HTTP ${resp.status}.`);
+    const bodyText = await resp.text().catch(() => '');
+    const err = new Error(`El feed público respondió HTTP ${resp.status}.`) as Error & { httpStatus?: number; responseBody?: string };
+    err.httpStatus = resp.status;
+    err.responseBody = bodyText.slice(0, 800);
+    throw err;
   }
 
   const reader = resp.body?.getReader();
@@ -387,7 +391,19 @@ export async function runFreeOpenFeedSync(
         });
       }
     } catch (err) {
-      errors.push(`${target.url.hostname}: ${err instanceof Error ? err.message : 'Error de lectura'}`);
+      const msg = err instanceof Error ? err.message : 'Error de lectura';
+      const httpStatus = (err as { httpStatus?: number })?.httpStatus ?? 0;
+      const responseBody = (err as { responseBody?: string })?.responseBody ?? msg;
+      errors.push(`${target.url.hostname}: ${msg}`);
+      await addApiErrorLog({
+        channel: 'free_rss',
+        endpoint: target.url.toString(),
+        http_status: httpStatus,
+        error_code: httpStatus ? `HTTP_${httpStatus}` : 'RSS_FETCH_ERROR',
+        message: `Fuente abierta ${target.url.hostname}: ${msg}`,
+        response_body: responseBody,
+        context_info: `Tag: ${target.tagHint}`,
+      });
     }
   }
 
