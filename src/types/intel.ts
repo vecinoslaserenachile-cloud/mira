@@ -131,6 +131,7 @@ export interface RankedAccount extends AccountRecord {
   total_posts: number;
   total_likes: number;
   total_comments: number;
+  estimated_reach: number;
   weekly_series: Array<{
     week_label: string;
     week_index: number;
@@ -140,6 +141,12 @@ export interface RankedAccount extends AccountRecord {
     anterior_ppi: number;
     actual_interactions: number;
     anterior_interactions: number;
+    actual_likes: number;
+    anterior_likes: number;
+    actual_reach: number;
+    anterior_reach: number;
+    actual_followers: number;
+    anterior_followers: number;
   }>;
   dominant_format: PostFormat;
   format_breakdown: Array<{
@@ -243,6 +250,27 @@ export interface ApiErrorLogRecord {
   created_at: string;
 }
 
+export interface Last24hSummary {
+  window_start: string;
+  window_end: string;
+  posts_count: number;
+  total_interactions: number;
+  likes: number;
+  comments: number;
+  avg_er: number;
+  active_accounts_count: number;
+  top_post: {
+    handle: string;
+    format: PostFormat;
+    er_percent: number;
+    interactions: number;
+    published_at: string;
+  } | null;
+  prev_24h_posts_count: number;
+  prev_24h_interactions: number;
+  prev_24h_avg_er: number;
+}
+
 export interface DashboardPayload {
   storage_engine: 'supabase' | 'sqlite_local';
   period: {
@@ -261,7 +289,13 @@ export interface DashboardPayload {
     total_mentions_indexed: number;
     er_change_pts: number;
     ppi_change_pts: number;
+    total_likes: number;
+    total_comments: number;
+    total_interactions: number;
+    estimated_reach: number;
+    total_followers: number;
   };
+  last_24h_summary: Last24hSummary;
   deep_listening: DeepListeningMetrics;
   format_efficiency: FormatEfficiencySummary[];
   sync_status: {
@@ -280,4 +314,36 @@ export interface DashboardPayload {
   posts: PostRecord[];
   alert_rules: AlertRuleRecord[];
   alert_events: AlertEventRecord[];
+}
+
+export interface KarmaConnectionTestResult {
+  ok: boolean;
+  key_present: boolean;
+  token_valid: boolean;
+  profile_valid: boolean;
+  http_status: number;
+  latency_ms: number;
+  network: string;
+  profile_id: string;
+  endpoint: string;
+  message: string;
+  raw_excerpt: string;
+  checked_at: string;
+}
+
+export interface KarmaRuntimeStatus {
+  key_present: boolean;
+  profile_ids_env_present: boolean;
+  in_progress: boolean;
+  started_at: string | null;
+  finished_at: string | null;
+  last_karma_sync_at: string | null;
+  interval_minutes: number;
+  default_test_profile: string;
+  default_test_network: string;
+  last_http_status: number | null;
+  last_message: string | null;
+  last_records_processed: number;
+  last_test: KarmaConnectionTestResult | null;
+  recent_runs: SyncRunRecord[];
 }

@@ -6,6 +6,7 @@ import {
   addSyncRun,
   getAllAccounts,
   getSetting,
+  getSyncRuns,
   setSetting,
   upsertAccount,
   upsertPost,
@@ -465,6 +466,236 @@ function interpretHttpError(status: number, network: string, profileId: string):
   return `Fanpage Karma respondió HTTP ${status} para ${network}/${profileId}.`;
 }
 
+export interface KarmaConnectionTestResult {
+  ok: boolean;
+  key_present: boolean;
+  token_valid: boolean;
+  profile_valid: boolean;
+  http_status: number;
+  latency_ms: number;
+  network: string;
+  profile_id: string;
+  endpoint: string;
+  message: string;
+  raw_excerpt: string;
+  checked_at: string;
+}
+
+const karmaRuntimeState: {
+  in_progress: boolean;
+  started_at: string | null;
+  finished_at: string | null;
+  last_http_status: number | null;
+  last_message: string | null;
+  last_records_processed: number;
+  last_test: KarmaConnectionTestResult | null;
+} = {
+  in_progress: false,
+  started_at: null,
+  finished_at: null,
+  last_http_status: null,
+  last_message: null,
+  last_records_processed: 0,
+  last_test: null,
+};
+
+export async function getKarmaRuntimeStatus() {
+  const [lastSyncAt, intervalStr, savedProfile, savedNetwork, recentRuns] = await Promise.all([
+    getSetting('last_karma_sync_at'),
+    getSetting('karma_interval_minutes'),
+    getSetting('karma_test_profile'),
+    getSetting('karma_test_network'),
+    getSyncRuns(12),
+  ]);
+  const karmaRuns = recentRuns.filter((r) => r.channel === 'fanpage_karma').slice(0, 5);
+  return {
+    key_present: Boolean(process.env.FANPAGE_KARMA_API_KEY?.trim()),
+    profile_ids_env_present: Boolean(process.env.FANPAGE_KARMA_PROFILE_IDS?.trim()),
+    in_progress: karmaRuntimeState.in_progress,
+    started_at: karmaRuntimeState.started_at,
+    finished_at: karmaRuntimeState.finished_at,
+    last_karma_sync_at: lastSyncAt,
+    interval_minutes: Math.max(5, Number(intervalStr || 60)),
+    default_test_profile: savedProfile || 'miradiols',
+    default_test_network: savedNetwork || 'instagram',
+    last_http_status: karmaRuntimeState.last_http_status,
+    last_message: karmaRuntimeState.last_message,
+    last_records_processed: karmaRuntimeState.last_records_processed,
+    last_test: karmaRuntimeState.last_test,
+    recent_runs: karmaRuns,
+  };
+}
+
+export async function testFanpageKarmaConnection(options?: {
+  profileId?: string;
+  network?: string;
+  period?: string;
+}): Promise<KarmaConnectionTestResult> {
+  const checkedAt = new Date().toISOString();
+  const apiKey = process.env.FANPAGE_KARMA_API_KEY?.trim();
+  let profileId = options?.profileId?.trim().replace(/^@/, '') || '';
+  let network = options?.network?.trim() || '';
+
+  if (!profileId) {
+    const saved = (await getSetting('karma_test_profile'))?.trim();
+    if (saved) profileId = saved.replace(/^@/, '');
+  }
+  if (!profileId) {
+    const envIds = (process.env.FANPAGE_KARMA_PROFILE_IDS || '').split(',').map((s) => s.trim()).filter(Boolean);
+    if (envIds[0]) {
+      const colonIdx = envIds[0].indexOf(':');
+      if (colonIdx > 0) {
+        network = network || envIds[0].slice(0, colonIdx).trim();
+        profileId = envIds[0].slice(colonIdx + 1).trim().replace(/^@/, '');
+      } else {
+        profileId = envIds[0].replace(/^@/, '');
+      }
+    }
+  }
+  if (!profileId) {
+    const accs = await getAllAccounts();
+    const firstSocial = accs.find((a) => !/noticia|prensa|rss/i.test(a.network));
+    if (firstSocial) {
+      profileId = firstSocial.handle.trim().replace(/^@/, '');
+      network = network || firstSocial.network;
+    } else {
+      profileId = 'miradiols';
+    }
+  }
+
+  const mappedNetwork = mapKarmaNetwork(network, profileId);
+
+  if (!apiKey) {
+    const res: KarmaConnectionTestResult = {
+      ok: false,
+      key_present: false,
+      token_valid: false,
+      profile_valid: false,
+      http_status: 0,
+      latency_ms: 0,
+      network: mappedNetwork,
+      profile_id: profileId,
+      endpoint: `https://app.fanpagekarma.com/api/v1/${mappedNetwork}/${profileId}/posts?token=***`,
+      message: 'No se detectó FANPAGE_KARMA_API_KEY en los Secrets del servidor.',
+      raw_excerpt: '',
+      checked_at: checkedAt,
+    };
+    karmaRuntimeState.last_test = res;
+    return res;
+  }
+
+  const periodParam =
+    options?.period && /^\d{4}-\d{2}-\d{2}_\d{4}-\d{2}-\d{2}$/.test(options.period.trim())
+      ? `&period=${encodeURIComponent(options.period.trim())}`
+      : '';
+  const url = `https://app.fanpagekarma.com/api/v1/${encodeURIComponent(mappedNetwork)}/${encodeURIComponent(profileId)}/posts?token=${encodeURIComponent(apiKey)}${periodParam}`;
+  const safeUrl = sanitizeUrlForLog(url);
+  const t0 = Date.now();
+
+  try {
+    const resp = await fetch(url, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(12000),
+    });
+    const latency = Date.now() - t0;
+    const rawText = await resp.text().catch(() => '');
+    const safeBody = redactSecret(rawText, apiKey).slice(0, 600);
+
+    let parsed: { data?: unknown; metadata?: { error?: string }; error?: unknown; message?: unknown } = {};
+    try {
+      parsed = JSON.parse(rawText) as typeof parsed;
+    } catch {
+      // non-JSON
+    }
+
+    if (resp.ok && !parsed.error && !parsed.metadata?.error) {
+      const itemsCount = Array.isArray(parsed.data) ? parsed.data.length : 0;
+      const res: KarmaConnectionTestResult = {
+        ok: true,
+        key_present: true,
+        token_valid: true,
+        profile_valid: true,
+        http_status: resp.status,
+        latency_ms: latency,
+        network: mappedNetwork,
+        profile_id: profileId,
+        endpoint: safeUrl,
+        message: `Conexión exitosa con Fanpage Karma (HTTP ${resp.status} en ${latency} ms). Clave API válida y ${itemsCount} publicaciones consultadas para ${mappedNetwork}/${profileId}.`,
+        raw_excerpt: safeBody,
+        checked_at: checkedAt,
+      };
+      karmaRuntimeState.last_test = res;
+      return res;
+    }
+
+    const tokenValid = resp.status !== 401;
+    const upstreamErr = String(parsed.metadata?.error || parsed.message || parsed.error || '').trim();
+    const message =
+      resp.status === 401
+        ? `HTTP 401: La clave FANPAGE_KARMA_API_KEY fue rechazada o expiró.`
+        : resp.status === 400 || resp.status === 404
+          ? `Clave API válida y aceptada por Fanpage Karma (HTTP ${resp.status}), pero el perfil "${profileId}" no es válido o no está activo en "${mappedNetwork}"${upstreamErr ? ` (${upstreamErr})` : ''}.`
+          : resp.status === 403
+            ? `Clave API reconocida (HTTP 403), pero tu plan actual de Fanpage Karma no habilita este endpoint o perfil.`
+            : `Fanpage Karma respondió HTTP ${resp.status}${upstreamErr ? `: ${upstreamErr}` : ''}.`;
+
+    await addApiErrorLog({
+      channel: 'fanpage_karma',
+      endpoint: safeUrl,
+      http_status: resp.status,
+      error_code: `TEST_HTTP_${resp.status}`,
+      message,
+      response_body: safeBody,
+      context_info: `Test Conexión · Red: ${mappedNetwork} · Perfil: ${profileId}`,
+    });
+
+    const res: KarmaConnectionTestResult = {
+      ok: false,
+      key_present: true,
+      token_valid: tokenValid,
+      profile_valid: false,
+      http_status: resp.status,
+      latency_ms: latency,
+      network: mappedNetwork,
+      profile_id: profileId,
+      endpoint: safeUrl,
+      message,
+      raw_excerpt: safeBody,
+      checked_at: checkedAt,
+    };
+    karmaRuntimeState.last_test = res;
+    return res;
+  } catch (err) {
+    const latency = Date.now() - t0;
+    const msg = redactSecret(err instanceof Error ? err.message : 'Error de red', apiKey);
+    await addApiErrorLog({
+      channel: 'fanpage_karma',
+      endpoint: safeUrl,
+      http_status: 0,
+      error_code: 'TEST_NETWORK_ERROR',
+      message: `Fallo de red o timeout al probar Fanpage Karma: ${msg}`,
+      response_body: msg,
+      context_info: `Test Conexión · Red: ${mappedNetwork} · Perfil: ${profileId}`,
+    });
+    const res: KarmaConnectionTestResult = {
+      ok: false,
+      key_present: true,
+      token_valid: false,
+      profile_valid: false,
+      http_status: 0,
+      latency_ms: latency,
+      network: mappedNetwork,
+      profile_id: profileId,
+      endpoint: safeUrl,
+      message: `Error de red o tiempo de espera agotado (${latency} ms): ${msg}`,
+      raw_excerpt: msg,
+      checked_at: checkedAt,
+    };
+    karmaRuntimeState.last_test = res;
+    return res;
+  }
+}
+
 export async function runFanpageKarmaSync(
   actorRole: string,
   ipAddress = '',
@@ -477,242 +708,265 @@ export async function runFanpageKarmaSync(
   message: string;
   records_processed: number;
 }> {
-  const apiKey = process.env.FANPAGE_KARMA_API_KEY?.trim();
-  if (!apiKey) {
-    const msg = 'FANPAGE_KARMA_API_KEY no está configurada en el entorno del servidor (Secrets).';
-    await addSyncRun({
-      channel: 'fanpage_karma',
-      status: 'warning',
-      records_processed: 0,
-      details: msg,
-    });
-    await addApiErrorLog({
-      channel: 'fanpage_karma',
-      endpoint: 'https://app.fanpagekarma.com/api/v1/{network}/{profileId}/posts?token=***',
-      http_status: 0,
-      error_code: 'MISSING_API_KEY',
-      message: msg,
-      response_body: 'Variable FANPAGE_KARMA_API_KEY vacía o ausente en process.env.',
-      context_info: 'Configuración de Secrets',
-    });
-    return {
-      ok: false,
-      configured: false,
-      http_status: 0,
-      errors_logged: 1,
-      message: msg,
-      records_processed: 0,
-    };
-  }
+  karmaRuntimeState.in_progress = true;
+  karmaRuntimeState.started_at = new Date().toISOString();
+  try {
+    const apiKey = process.env.FANPAGE_KARMA_API_KEY?.trim();
+    if (!apiKey) {
+      const msg = 'FANPAGE_KARMA_API_KEY no está configurada en el entorno del servidor (Secrets).';
+      await addSyncRun({
+        channel: 'fanpage_karma',
+        status: 'warning',
+        records_processed: 0,
+        details: msg,
+      });
+      await addApiErrorLog({
+        channel: 'fanpage_karma',
+        endpoint: 'https://app.fanpagekarma.com/api/v1/{network}/{profileId}/posts?token=***',
+        http_status: 0,
+        error_code: 'MISSING_API_KEY',
+        message: msg,
+        response_body: 'Variable FANPAGE_KARMA_API_KEY vacía o ausente en process.env.',
+        context_info: 'Configuración de Secrets',
+      });
+      karmaRuntimeState.last_http_status = 0;
+      karmaRuntimeState.last_message = msg;
+      karmaRuntimeState.last_records_processed = 0;
+      return {
+        ok: false,
+        configured: false,
+        http_status: 0,
+        errors_logged: 1,
+        message: msg,
+        records_processed: 0,
+      };
+    }
 
-  type KarmaTarget = { network: string; profileId: string; displayHandle: string };
-  const targets: KarmaTarget[] = [];
+    type KarmaTarget = { network: string; profileId: string; displayHandle: string };
+    const targets: KarmaTarget[] = [];
 
-  if (options?.profileId?.trim()) {
-    const cleanId = options.profileId.trim().replace(/^@/, '');
-    const net = mapKarmaNetwork(options.network, cleanId);
-    targets.push({
-      network: net,
-      profileId: cleanId,
-      displayHandle: /^\d+$/.test(cleanId) ? cleanId : `@${cleanId}`,
-    });
-  } else {
-    const profileIdsRaw = process.env.FANPAGE_KARMA_PROFILE_IDS?.trim() || '';
-    if (profileIdsRaw) {
-      for (const entry of profileIdsRaw.split(',').map((s) => s.trim()).filter(Boolean)) {
-        const colonIdx = entry.indexOf(':');
-        if (colonIdx > 0) {
-          const netPart = entry.slice(0, colonIdx).trim();
-          const idPart = entry.slice(colonIdx + 1).trim().replace(/^@/, '');
-          if (idPart) {
+    if (options?.profileId?.trim()) {
+      const cleanId = options.profileId.trim().replace(/^@/, '');
+      const net = mapKarmaNetwork(options.network, cleanId);
+      targets.push({
+        network: net,
+        profileId: cleanId,
+        displayHandle: /^\d+$/.test(cleanId) ? cleanId : `@${cleanId}`,
+      });
+    } else {
+      const profileIdsRaw = process.env.FANPAGE_KARMA_PROFILE_IDS?.trim() || '';
+      if (profileIdsRaw) {
+        for (const entry of profileIdsRaw.split(',').map((s) => s.trim()).filter(Boolean)) {
+          const colonIdx = entry.indexOf(':');
+          if (colonIdx > 0) {
+            const netPart = entry.slice(0, colonIdx).trim();
+            const idPart = entry.slice(colonIdx + 1).trim().replace(/^@/, '');
+            if (idPart) {
+              targets.push({
+                network: mapKarmaNetwork(netPart, idPart),
+                profileId: idPart,
+                displayHandle: /^\d+$/.test(idPart) ? idPart : `@${idPart}`,
+              });
+            }
+          } else {
+            const cleanId = entry.replace(/^@/, '');
             targets.push({
-              network: mapKarmaNetwork(netPart, idPart),
-              profileId: idPart,
-              displayHandle: /^\d+$/.test(idPart) ? idPart : `@${idPart}`,
+              network: mapKarmaNetwork('', cleanId),
+              profileId: cleanId,
+              displayHandle: /^\d+$/.test(cleanId) ? cleanId : `@${cleanId}`,
             });
           }
-        } else {
-          const cleanId = entry.replace(/^@/, '');
+        }
+      } else {
+        const dbAccounts = await getAllAccounts();
+        for (const acc of dbAccounts) {
+          const netLow = acc.network.toLowerCase();
+          if (netLow.includes('noticia') || netLow.includes('prensa') || netLow.includes('rss')) continue;
+          const cleanId = acc.handle.trim().replace(/^@/, '');
+          if (!cleanId) continue;
           targets.push({
-            network: mapKarmaNetwork('', cleanId),
+            network: mapKarmaNetwork(acc.network, cleanId),
             profileId: cleanId,
-            displayHandle: /^\d+$/.test(cleanId) ? cleanId : `@${cleanId}`,
+            displayHandle: acc.handle.trim(),
           });
         }
       }
-    } else {
-      const dbAccounts = await getAllAccounts();
-      for (const acc of dbAccounts) {
-        const netLow = acc.network.toLowerCase();
-        if (netLow.includes('noticia') || netLow.includes('prensa') || netLow.includes('rss')) continue;
-        const cleanId = acc.handle.trim().replace(/^@/, '');
-        if (!cleanId) continue;
-        targets.push({
-          network: mapKarmaNetwork(acc.network, cleanId),
-          profileId: cleanId,
-          displayHandle: acc.handle.trim(),
-        });
-      }
     }
-  }
 
-  if (targets.length === 0) {
-    return {
-      ok: false,
-      configured: true,
-      http_status: 0,
-      errors_logged: 0,
-      message: 'No hay cuentas sociales registradas ni FANPAGE_KARMA_PROFILE_IDS definido.',
-      records_processed: 0,
-    };
-  }
-
-  const posts: NonNullable<NormalizedIngestPayload['posts']> = [];
-  const snapshots: NonNullable<NormalizedIngestPayload['snapshots']> = [];
-  let errorsLogged = 0;
-  let lastHttpStatus: number | undefined;
-  let lastErrorMessage = '';
-
-  const periodParam =
-    options?.period && /^\d{4}-\d{2}-\d{2}_\d{4}-\d{2}-\d{2}$/.test(options.period.trim())
-      ? `&period=${encodeURIComponent(options.period.trim())}`
-      : '';
-
-  for (const target of targets) {
-    const url = `https://app.fanpagekarma.com/api/v1/${encodeURIComponent(target.network)}/${encodeURIComponent(target.profileId)}/posts?token=${encodeURIComponent(apiKey)}${periodParam}`;
-    const safeUrl = sanitizeUrlForLog(url);
-    try {
-      const resp = await fetch(url, {
-        headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(12000),
-      });
-      const rawText = await resp.text().catch(() => '');
-
-      if (!resp.ok) {
-        lastHttpStatus = resp.status;
-        const interpreted = interpretHttpError(resp.status, target.network, target.profileId);
-        lastErrorMessage = interpreted;
-        errorsLogged += 1;
-        await addApiErrorLog({
-          channel: 'fanpage_karma',
-          endpoint: safeUrl,
-          http_status: resp.status,
-          error_code: `HTTP_${resp.status}`,
-          message: interpreted,
-          response_body: redactSecret(rawText || resp.statusText || 'Sin cuerpo de respuesta', apiKey),
-          context_info: `Red: ${target.network} · Perfil: ${target.profileId}`,
-        });
-        if (resp.status === 401) {
-          break;
-        }
-        continue;
-      }
-
-      let json: { data?: Array<Record<string, unknown>>; error?: unknown; message?: unknown } = {};
-      try {
-        json = JSON.parse(rawText) as { data?: Array<Record<string, unknown>>; error?: unknown; message?: unknown };
-      } catch {
-        lastHttpStatus = resp.status;
-        lastErrorMessage = `Fanpage Karma devolvió respuesta no JSON (HTTP ${resp.status}) para ${target.profileId}.`;
-        errorsLogged += 1;
-        await addApiErrorLog({
-          channel: 'fanpage_karma',
-          endpoint: safeUrl,
-          http_status: resp.status,
-          error_code: 'INVALID_JSON',
-          message: lastErrorMessage,
-          response_body: redactSecret(rawText, apiKey),
-          context_info: `Red: ${target.network} · Perfil: ${target.profileId}`,
-        });
-        continue;
-      }
-
-      if (json.error) {
-        lastHttpStatus = resp.status;
-        lastErrorMessage = `Fanpage Karma reportó error en payload (HTTP ${resp.status}): ${String(json.message || json.error)}`;
-        errorsLogged += 1;
-        await addApiErrorLog({
-          channel: 'fanpage_karma',
-          endpoint: safeUrl,
-          http_status: resp.status,
-          error_code: 'API_PAYLOAD_ERROR',
-          message: lastErrorMessage,
-          response_body: redactSecret(rawText, apiKey),
-          context_info: `Red: ${target.network} · Perfil: ${target.profileId}`,
-        });
-        continue;
-      }
-
-      const items = Array.isArray(json.data) ? json.data : [];
-      for (const item of items.slice(0, 25)) {
-        posts.push({
-          post_id: String(item.id || `fk_${target.profileId}_${Date.now()}`),
-          handle: target.displayHandle,
-          published_at: String(item.date || new Date().toISOString()).slice(0, 10),
-          format: String(item.type || 'Imagen'),
-          caption: String(item.message || item.text || 'Publicación sincronizada'),
-          likes: Number(item.likes || 0),
-          comments: Number(item.comments || 0),
-          er_percent: item.engagement ? Number(item.engagement) * 100 : undefined,
-        });
-      }
-      snapshots.push({
-        handle: target.displayHandle,
-        snapshot_date: new Date().toISOString().slice(0, 10),
-        cycle_label: 'actual',
-        week_index: 4,
-        posts_count: items.length,
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Error de red consultando Fanpage Karma';
-      lastHttpStatus = 0;
-      lastErrorMessage = `Fallo de red/timeout en ${target.network}/${target.profileId}: ${msg}`;
-      errorsLogged += 1;
-      await addApiErrorLog({
-        channel: 'fanpage_karma',
-        endpoint: safeUrl,
+    if (targets.length === 0) {
+      const msg = 'No hay cuentas sociales registradas ni FANPAGE_KARMA_PROFILE_IDS definido.';
+      karmaRuntimeState.last_http_status = 0;
+      karmaRuntimeState.last_message = msg;
+      karmaRuntimeState.last_records_processed = 0;
+      return {
+        ok: false,
+        configured: true,
         http_status: 0,
-        error_code: 'NETWORK_OR_TIMEOUT',
-        message: lastErrorMessage,
-        response_body: redactSecret(msg, apiKey),
-        context_info: `Red: ${target.network} · Perfil: ${target.profileId}`,
-      });
+        errors_logged: 0,
+        message: msg,
+        records_processed: 0,
+      };
     }
-  }
 
-  if (posts.length === 0 && snapshots.length === 0) {
-    const finalMsg =
-      lastErrorMessage || 'No se obtuvieron registros desde Fanpage Karma API.';
-    await addSyncRun({
-      channel: 'fanpage_karma',
-      status: 'error',
-      records_processed: 0,
-      details: finalMsg,
-    });
-    return {
-      ok: false,
-      configured: true,
-      http_status: lastHttpStatus,
-      errors_logged: errorsLogged,
-      message: `${finalMsg} Revisa la pestaña "Log de Errores" para ver el detalle completo.`,
-      records_processed: 0,
-    };
-  }
+    const posts: NonNullable<NormalizedIngestPayload['posts']> = [];
+    const snapshots: NonNullable<NormalizedIngestPayload['snapshots']> = [];
+    let errorsLogged = 0;
+    let lastHttpStatus: number | undefined;
+    let lastErrorMessage = '';
 
-  const result = await processNormalizedIngest({ snapshots, posts }, 'fanpage_karma', actorRole, ipAddress);
-  await setSetting('last_karma_sync_at', new Date().toISOString());
+    const periodParam =
+      options?.period && /^\d{4}-\d{2}-\d{2}_\d{4}-\d{2}-\d{2}$/.test(options.period.trim())
+        ? `&period=${encodeURIComponent(options.period.trim())}`
+        : '';
 
-  return {
-    ok: true,
-    configured: true,
-    http_status: 200,
-    errors_logged: errorsLogged,
-    message:
+    for (const target of targets) {
+      const url = `https://app.fanpagekarma.com/api/v1/${encodeURIComponent(target.network)}/${encodeURIComponent(target.profileId)}/posts?token=${encodeURIComponent(apiKey)}${periodParam}`;
+      const safeUrl = sanitizeUrlForLog(url);
+      try {
+        const resp = await fetch(url, {
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(12000),
+        });
+        const rawText = await resp.text().catch(() => '');
+
+        if (!resp.ok) {
+          lastHttpStatus = resp.status;
+          const interpreted = interpretHttpError(resp.status, target.network, target.profileId);
+          lastErrorMessage = interpreted;
+          errorsLogged += 1;
+          await addApiErrorLog({
+            channel: 'fanpage_karma',
+            endpoint: safeUrl,
+            http_status: resp.status,
+            error_code: `HTTP_${resp.status}`,
+            message: interpreted,
+            response_body: redactSecret(rawText || resp.statusText || 'Sin cuerpo de respuesta', apiKey),
+            context_info: `Red: ${target.network} · Perfil: ${target.profileId}`,
+          });
+          if (resp.status === 401) {
+            break;
+          }
+          continue;
+        }
+
+        let json: { data?: Array<Record<string, unknown>>; error?: unknown; message?: unknown } = {};
+        try {
+          json = JSON.parse(rawText) as { data?: Array<Record<string, unknown>>; error?: unknown; message?: unknown };
+        } catch {
+          lastHttpStatus = resp.status;
+          lastErrorMessage = `Fanpage Karma devolvió respuesta no JSON (HTTP ${resp.status}) para ${target.profileId}.`;
+          errorsLogged += 1;
+          await addApiErrorLog({
+            channel: 'fanpage_karma',
+            endpoint: safeUrl,
+            http_status: resp.status,
+            error_code: 'INVALID_JSON',
+            message: lastErrorMessage,
+            response_body: redactSecret(rawText, apiKey),
+            context_info: `Red: ${target.network} · Perfil: ${target.profileId}`,
+          });
+          continue;
+        }
+
+        if (json.error) {
+          lastHttpStatus = resp.status;
+          lastErrorMessage = `Fanpage Karma reportó error en payload (HTTP ${resp.status}): ${String(json.message || json.error)}`;
+          errorsLogged += 1;
+          await addApiErrorLog({
+            channel: 'fanpage_karma',
+            endpoint: safeUrl,
+            http_status: resp.status,
+            error_code: 'API_PAYLOAD_ERROR',
+            message: lastErrorMessage,
+            response_body: redactSecret(rawText, apiKey),
+            context_info: `Red: ${target.network} · Perfil: ${target.profileId}`,
+          });
+          continue;
+        }
+
+        const items = Array.isArray(json.data) ? json.data : [];
+        for (const item of items.slice(0, 25)) {
+          posts.push({
+            post_id: String(item.id || `fk_${target.profileId}_${Date.now()}`),
+            handle: target.displayHandle,
+            published_at: String(item.date || new Date().toISOString()).slice(0, 10),
+            format: String(item.type || 'Imagen'),
+            caption: String(item.message || item.text || 'Publicación sincronizada'),
+            likes: Number(item.likes || 0),
+            comments: Number(item.comments || 0),
+            er_percent: item.engagement ? Number(item.engagement) * 100 : undefined,
+          });
+        }
+        snapshots.push({
+          handle: target.displayHandle,
+          snapshot_date: new Date().toISOString().slice(0, 10),
+          cycle_label: 'actual',
+          week_index: 4,
+          posts_count: items.length,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Error de red consultando Fanpage Karma';
+        lastHttpStatus = 0;
+        lastErrorMessage = `Fallo de red/timeout en ${target.network}/${target.profileId}: ${msg}`;
+        errorsLogged += 1;
+        await addApiErrorLog({
+          channel: 'fanpage_karma',
+          endpoint: safeUrl,
+          http_status: 0,
+          error_code: 'NETWORK_OR_TIMEOUT',
+          message: lastErrorMessage,
+          response_body: redactSecret(msg, apiKey),
+          context_info: `Red: ${target.network} · Perfil: ${target.profileId}`,
+        });
+      }
+    }
+
+    if (posts.length === 0 && snapshots.length === 0) {
+      const finalMsg =
+        lastErrorMessage || 'No se obtuvieron registros desde Fanpage Karma API.';
+      await addSyncRun({
+        channel: 'fanpage_karma',
+        status: 'error',
+        records_processed: 0,
+        details: finalMsg,
+      });
+      karmaRuntimeState.last_http_status = lastHttpStatus ?? 0;
+      karmaRuntimeState.last_message = finalMsg;
+      karmaRuntimeState.last_records_processed = 0;
+      return {
+        ok: false,
+        configured: true,
+        http_status: lastHttpStatus,
+        errors_logged: errorsLogged,
+        message: `${finalMsg} Revisa la pestaña "Log de Errores" para ver el detalle completo.`,
+        records_processed: 0,
+      };
+    }
+
+    const result = await processNormalizedIngest({ snapshots, posts }, 'fanpage_karma', actorRole, ipAddress);
+    await setSetting('last_karma_sync_at', new Date().toISOString());
+    const totalProcessed = result.posts_processed + result.snapshots_processed;
+    const okMsg =
       errorsLogged > 0
         ? `Sincronización parcial Fanpage Karma: ${result.posts_processed} publicaciones procesadas (${errorsLogged} errores registrados en Log de Errores).`
-        : `Sincronización completada con Fanpage Karma API: ${result.posts_processed} publicaciones procesadas.`,
-    records_processed: result.posts_processed + result.snapshots_processed,
-  };
+        : `Sincronización completada con Fanpage Karma API: ${result.posts_processed} publicaciones procesadas.`;
+
+    karmaRuntimeState.last_http_status = 200;
+    karmaRuntimeState.last_message = okMsg;
+    karmaRuntimeState.last_records_processed = totalProcessed;
+
+    return {
+      ok: true,
+      configured: true,
+      http_status: 200,
+      errors_logged: errorsLogged,
+      message: okMsg,
+      records_processed: totalProcessed,
+    };
+  } finally {
+    karmaRuntimeState.in_progress = false;
+    karmaRuntimeState.finished_at = new Date().toISOString();
+  }
 }
 
 let karmaTimer: ReturnType<typeof setInterval> | null = null;

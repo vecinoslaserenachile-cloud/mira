@@ -4,6 +4,7 @@ import {
   Bell,
   BellRing,
   Calendar,
+  Clock,
   Database,
   Download,
   FileText,
@@ -22,7 +23,9 @@ import {
 } from 'lucide-react';
 import { AnalyticsCopilotDrawer } from './components/AnalyticsCopilotDrawer.tsx';
 import { DeepListeningPanel } from './components/DeepListeningPanel.tsx';
+import { FormatAttributionRadar } from './components/FormatAttributionRadar.tsx';
 import { IndicatorTooltip, MethodologyGlossaryPanel } from './components/IndicatorTooltip.tsx';
+import { PerformanceHeatmap } from './components/PerformanceHeatmap.tsx';
 import { SemanticNetworkView } from './components/SemanticNetworkView.tsx';
 import { SpiralStaircase3D } from './components/SpiralStaircase3D.tsx';
 import { type ConsoleTabId, TermsAndIngestDrawer } from './components/TermsAndIngestDrawer.tsx';
@@ -139,7 +142,7 @@ export default function App() {
   }, []);
 
   // Prominent PERIODO date-range selector state
-  type PeriodPreset = 'all' | '7d' | '14d' | '28d' | '90d' | '365d' | 'custom';
+  type PeriodPreset = 'all' | '24h' | '7d' | '14d' | '28d' | '90d' | '365d' | 'custom';
   const [periodPreset, setPeriodPreset] = useState<PeriodPreset>('all');
   const [periodFrom, setPeriodFrom] = useState<string>('');
   const [periodTo, setPeriodTo] = useState<string>('');
@@ -151,16 +154,22 @@ export default function App() {
       setPeriodTo('');
       return;
     }
-    const daysMap: Record<Exclude<PeriodPreset, 'all' | 'custom'>, number> = {
+    const endIso = payload?.period?.max_date || new Date().toISOString().slice(0, 10);
+    const endDate = new Date(`${endIso}T12:00:00Z`);
+    if (preset === '24h') {
+      const startDate = new Date(endDate.getTime() - 86400 * 1000);
+      setPeriodFrom(startDate.toISOString().slice(0, 10));
+      setPeriodTo(endIso);
+      return;
+    }
+    const daysMap: Record<Exclude<PeriodPreset, 'all' | '24h' | 'custom'>, number> = {
       '7d': 7,
       '14d': 14,
       '28d': 28,
       '90d': 90,
       '365d': 365,
     };
-    const days = daysMap[preset as Exclude<PeriodPreset, 'all' | 'custom'>];
-    const endIso = payload?.period?.max_date || new Date().toISOString().slice(0, 10);
-    const endDate = new Date(`${endIso}T12:00:00Z`);
+    const days = daysMap[preset as Exclude<PeriodPreset, 'all' | '24h' | 'custom'>];
     const startDate = new Date(endDate.getTime() - (days - 1) * 86400 * 1000);
     setPeriodFrom(startDate.toISOString().slice(0, 10));
     setPeriodTo(endIso);
@@ -650,6 +659,7 @@ export default function App() {
                 {(
                   [
                     { id: 'all', label: 'Todo' },
+                    { id: '24h', label: '24 horas' },
                     { id: '7d', label: '7 días' },
                     { id: '14d', label: '14 días' },
                     { id: '28d', label: '28 días' },
@@ -779,23 +789,27 @@ export default function App() {
                   }
                 >
                   <div className={`rounded-xl bg-[#0D162B] border border-slate-800/90 ${isCompact ? 'p-3.5' : 'p-6'}`}>
-                    <div className="text-xs text-slate-400 mb-1">Cuentas Monitoreadas</div>
+                    <div className="text-xs text-slate-400 mb-1">Cuentas y Seguidores</div>
                     <div
                       className={`${isCompact ? 'text-2xl' : 'text-3xl sm:text-4xl'} font-bold font-mono text-white tabular-nums`}
                     >
-                      {payload.global_kpis.total_accounts}
+                      {payload.global_kpis.total_followers.toLocaleString('es-419')}
                     </div>
-                    <div className="text-xs text-slate-400 mt-1.5">Activas en ciclo continuo</div>
+                    <div className="text-xs text-slate-400 mt-1.5 font-mono tabular-nums">
+                      {payload.global_kpis.total_accounts} cuentas monitoreadas
+                    </div>
                   </div>
 
                   <div className={`rounded-xl bg-[#0D162B] border border-slate-800/90 ${isCompact ? 'p-3.5' : 'p-6'}`}>
-                    <div className="text-xs text-slate-400 mb-1">Publicaciones Analizadas</div>
+                    <div className="text-xs text-slate-400 mb-1">Interacciones y Me gusta</div>
                     <div
                       className={`${isCompact ? 'text-2xl' : 'text-3xl sm:text-4xl'} font-bold font-mono text-cyan-300 tabular-nums`}
                     >
-                      {payload.global_kpis.total_posts}
+                      {payload.global_kpis.total_interactions.toLocaleString('es-419')}
                     </div>
-                    <div className="text-xs text-slate-400 mt-1.5">Indexadas por motor semántico</div>
+                    <div className="text-xs text-slate-400 mt-1.5 font-mono tabular-nums">
+                      {payload.global_kpis.total_likes.toLocaleString('es-419')} me gusta · {payload.global_kpis.total_posts} posts
+                    </div>
                   </div>
 
                   <div className={`rounded-xl bg-[#0D162B] border border-slate-800/90 ${isCompact ? 'p-3.5' : 'p-6'}`}>
@@ -809,7 +823,7 @@ export default function App() {
                     </div>
                     <div className="text-xs font-mono mt-1.5 text-emerald-300 tabular-nums">
                       {payload.global_kpis.er_change_pts >= 0 ? '+' : ''}
-                      {payload.global_kpis.er_change_pts} pts vs mes anterior
+                      {payload.global_kpis.er_change_pts} pts vs período previo
                     </div>
                   </div>
 
@@ -824,22 +838,127 @@ export default function App() {
                     </div>
                     <div className="text-xs font-mono mt-1.5 text-amber-200 tabular-nums">
                       {payload.global_kpis.ppi_change_pts >= 0 ? '+' : ''}
-                      {payload.global_kpis.ppi_change_pts} pts intermensual
+                      {payload.global_kpis.ppi_change_pts} pts vs período previo
                     </div>
                   </div>
 
                   <div className={`rounded-xl bg-[#0D162B] border border-slate-800/90 ${isCompact ? 'p-3.5' : 'p-6'}`}>
-                    <div className="text-xs text-slate-400 mb-1">Menciones Indexadas</div>
+                    <div className="text-xs text-slate-400 mb-1">Alcance Est. del Período</div>
                     <div
                       className={`${isCompact ? 'text-2xl' : 'text-3xl sm:text-4xl'} font-bold font-mono text-white tabular-nums`}
                     >
-                      {payload.global_kpis.total_mentions_indexed}
+                      {payload.global_kpis.estimated_reach.toLocaleString('es-419')}
                     </div>
-                    <div className="text-xs text-slate-400 mt-1.5">
-                      {payload.terms.filter((t) => t.is_active).length} conceptos activos
+                    <div className="text-xs text-slate-400 mt-1.5 font-mono tabular-nums">
+                      {payload.global_kpis.total_mentions_indexed} menciones indexadas
                     </div>
                   </div>
                 </div>
+
+                {/* Strict 24-Hour Executive Indicators Block (Independent of Global Date Filter) */}
+                {payload.last_24h_summary && (() => {
+                  const s24 = payload.last_24h_summary;
+                  const postsDelta = s24.posts_count - s24.prev_24h_posts_count;
+                  const interactionsDeltaPct =
+                    s24.prev_24h_interactions > 0
+                      ? Number(
+                          (
+                            ((s24.total_interactions - s24.prev_24h_interactions) /
+                              s24.prev_24h_interactions) *
+                            100
+                          ).toFixed(1)
+                        )
+                      : 0;
+                  const erDeltaPts = Number((s24.avg_er - s24.prev_24h_avg_er).toFixed(2));
+                  return (
+                    <section
+                      aria-label="Indicadores ejecutivos de las últimas 24 horas"
+                      className={`rounded-xl bg-[#0D162B] border border-cyan-500/35 ${isCompact ? 'p-4 space-y-3' : 'p-6 space-y-4'}`}
+                    >
+                      <div className="flex flex-wrap items-baseline justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Clock className="w-4 h-4 text-cyan-300 shrink-0" />
+                          <h3 className="text-base font-semibold text-white">
+                            Pulso Ejecutivo · Últimas 24 Horas
+                          </h3>
+                        </div>
+                        <div className="text-xs text-slate-400 font-mono tabular-nums">
+                          <span>
+                            {s24.window_start} → {s24.window_end}
+                          </span>
+                          <span aria-hidden="true"> · </span>
+                          <span className="text-cyan-300">Independiente del selector global</span>
+                        </div>
+                      </div>
+
+                      <div className={`grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 ${isCompact ? 'gap-3' : 'gap-4'}`}>
+                        <div className={`rounded-lg bg-[#070D1B] border border-slate-800 ${isCompact ? 'p-3' : 'p-4'}`}>
+                          <div className="text-xs text-slate-400">Posts (24h)</div>
+                          <div
+                            className={`${isCompact ? 'text-xl' : 'text-2xl'} font-bold font-mono text-white tabular-nums mt-1`}
+                          >
+                            {s24.posts_count}
+                          </div>
+                          <div
+                            className={`text-xs font-mono tabular-nums mt-1 ${
+                              postsDelta >= 0 ? 'text-emerald-400' : 'text-amber-300'
+                            }`}
+                          >
+                            {postsDelta >= 0 ? '+' : ''}
+                            {postsDelta} vs 24h previas ({s24.prev_24h_posts_count})
+                          </div>
+                        </div>
+
+                        <div className={`rounded-lg bg-[#070D1B] border border-slate-800 ${isCompact ? 'p-3' : 'p-4'}`}>
+                          <div className="text-xs text-slate-400">Interacciones (24h)</div>
+                          <div
+                            className={`${isCompact ? 'text-xl' : 'text-2xl'} font-bold font-mono text-cyan-300 tabular-nums mt-1`}
+                          >
+                            {s24.total_interactions.toLocaleString('es-419')}
+                          </div>
+                          <div className="text-xs font-mono text-slate-400 tabular-nums mt-1">
+                            {s24.likes.toLocaleString('es-419')} me gusta · {s24.comments.toLocaleString('es-419')} com.
+                            {s24.prev_24h_interactions > 0 ? ` (${interactionsDeltaPct >= 0 ? '+' : ''}${interactionsDeltaPct}%)` : ''}
+                          </div>
+                        </div>
+
+                        <div className={`rounded-lg bg-[#070D1B] border border-slate-800 ${isCompact ? 'p-3' : 'p-4'}`}>
+                          <div className="text-xs text-slate-400">
+                            <IndicatorTooltip metric="ER" label="ER% Promedio (24h)" />
+                          </div>
+                          <div
+                            className={`${isCompact ? 'text-xl' : 'text-2xl'} font-bold font-mono text-emerald-400 tabular-nums mt-1`}
+                          >
+                            {s24.avg_er.toFixed(2)}%
+                          </div>
+                          <div
+                            className={`text-xs font-mono tabular-nums mt-1 ${
+                              erDeltaPts >= 0 ? 'text-emerald-300' : 'text-amber-300'
+                            }`}
+                          >
+                            {erDeltaPts >= 0 ? '+' : ''}
+                            {erDeltaPts} pts vs 24h previas
+                          </div>
+                        </div>
+
+                        <div className={`rounded-lg bg-[#070D1B] border border-slate-800 ${isCompact ? 'p-3' : 'p-4'}`}>
+                          <div className="text-xs text-slate-400">Cuentas Activas y Líder (24h)</div>
+                          <div
+                            className={`${isCompact ? 'text-xl' : 'text-2xl'} font-bold font-mono text-amber-300 tabular-nums mt-1`}
+                          >
+                            {s24.active_accounts_count}{' '}
+                            <span className="text-xs font-normal text-slate-400">actores</span>
+                          </div>
+                          <div className="text-xs font-mono text-slate-300 truncate mt-1">
+                            {s24.top_post
+                              ? `Top: ${s24.top_post.handle} (${s24.top_post.format} · ${s24.top_post.er_percent.toFixed(2)}%)`
+                              : 'Sin publicaciones recientes en 24h'}
+                          </div>
+                        </div>
+                      </div>
+                    </section>
+                  );
+                })()}
 
                 {/* Sync Channels & Top Leaders */}
                 <div className={`grid grid-cols-1 lg:grid-cols-12 items-stretch ${isCompact ? 'gap-4' : 'gap-6'}`}>
@@ -1121,10 +1240,18 @@ export default function App() {
                             </div>
                           </div>
 
-                          <div className="pt-2 border-t border-slate-800/80 grid grid-cols-3 gap-2 text-xs">
+                          <div className="pt-2 border-t border-slate-800/80 grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
                             <div>
-                              <div className="text-slate-400 text-[11px]">Posts</div>
-                              <div className="font-mono font-semibold text-white tabular-nums">{selectedAccount.total_posts}</div>
+                              <div className="text-slate-400 text-[11px]">Alcance Est.</div>
+                              <div className="font-mono font-semibold text-cyan-300 tabular-nums">
+                                {selectedAccount.estimated_reach.toLocaleString('es-419')}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-slate-400 text-[11px]">Interacciones</div>
+                              <div className="font-mono font-semibold text-white tabular-nums">
+                                {(selectedAccount.total_likes + selectedAccount.total_comments).toLocaleString('es-419')}
+                              </div>
                             </div>
                             <div>
                               <div className="text-slate-400 text-[11px]">Me gusta</div>
@@ -1133,13 +1260,22 @@ export default function App() {
                               </div>
                             </div>
                             <div>
-                              <div className="text-slate-400 text-[11px]">Formato líder</div>
-                              <div className="font-mono font-semibold text-emerald-400">{selectedAccount.dominant_format}</div>
+                              <div className="text-slate-400 text-[11px]">Posts · Líder</div>
+                              <div className="font-mono font-semibold text-emerald-400 tabular-nums">
+                                {selectedAccount.total_posts} · {selectedAccount.dominant_format}
+                              </div>
                             </div>
                           </div>
                         </div>
 
-                        <TimeSeriesChart account={selectedAccount} metric="er" compact={isCompact} />
+                        <TimeSeriesChart
+                          account={selectedAccount}
+                          metric="er"
+                          compact={isCompact}
+                          showProjection
+                          allowMetricToggle
+                          isFilteredPeriod={payload.period?.is_filtered}
+                        />
                       </>
                     )}
                   </div>
@@ -1389,6 +1525,13 @@ export default function App() {
                     </div>
                   </div>
                 </div>
+
+                {/* Format Attribution Analysis & Comparative Radar Chart */}
+                <FormatAttributionRadar
+                  formatEfficiency={payload.format_efficiency}
+                  accounts={payload.accounts}
+                  posts={payload.posts}
+                />
               </div>
             )}
 
@@ -1481,9 +1624,27 @@ export default function App() {
 
                 {/* Synchronized Dual Time-Series */}
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                  <TimeSeriesChart account={duelActorA} metric="er" />
-                  <TimeSeriesChart account={duelActorB} metric="er" />
+                  <TimeSeriesChart
+                    account={duelActorA}
+                    metric="er"
+                    allowMetricToggle
+                    isFilteredPeriod={payload.period?.is_filtered}
+                  />
+                  <TimeSeriesChart
+                    account={duelActorB}
+                    metric="er"
+                    allowMetricToggle
+                    isFilteredPeriod={payload.period?.is_filtered}
+                  />
                 </div>
+
+                {/* Performance Heatmap: Hourly Interaction Intensity (Actor A vs B) */}
+                <PerformanceHeatmap
+                  actorA={duelActorA}
+                  actorB={duelActorB}
+                  posts={payload.posts}
+                  accounts={payload.accounts}
+                />
 
                 {/* Format Mix Duel */}
                 <div className="rounded-xl bg-[#0D162B] border border-slate-800/90 p-5">
@@ -1796,7 +1957,14 @@ export default function App() {
                     <MethodologyGlossaryPanel />
                   </div>
                   <div className="lg:col-span-5">
-                    {selectedAccount && <TimeSeriesChart account={selectedAccount} metric="ppi" />}
+                    {selectedAccount && (
+                      <TimeSeriesChart
+                        account={selectedAccount}
+                        metric="ppi"
+                        allowMetricToggle
+                        isFilteredPeriod={payload.period?.is_filtered}
+                      />
+                    )}
                   </div>
                 </div>
 

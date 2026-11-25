@@ -17,6 +17,7 @@ import {
   acknowledgeAllAlertEvents,
   addAuditLog,
   clearApiErrorLogs,
+  closeDb,
   createAlertRule,
   createSearchTerm,
   deleteAccount,
@@ -37,10 +38,12 @@ import { askAnalyticsCopilot, synthesizeExecutiveSpeech } from './src/server/aiC
 import { assertSafePublicFeedUrl, runFreeOpenFeedSync, startFreeFeedScheduler } from './src/server/freeFeeds.ts';
 import { buildDashboardPayload, reindexAllPosts } from './src/server/indexer.ts';
 import {
+  getKarmaRuntimeStatus,
   parseSpreadsheetBuffer,
   processNormalizedIngest,
   runFanpageKarmaSync,
   startKarmaScheduler,
+  testFanpageKarmaConnection,
   type NormalizedIngestPayload,
 } from './src/server/ingestion.ts';
 import type { AlertCondition, AlertMetric, TermType } from './src/types/intel.ts';
@@ -530,7 +533,67 @@ apiRouter.post('/monitoring/sync-free', requireAnalystAuth, async (req: AuthRequ
   }
 });
 
-// Channel 1 (Optional Paid API): Fanpage Karma scheduled sync trigger & interval config
+// Channel 1 (Optional Paid API): Fanpage Karma real-time status, config, connection test & sync trigger
+apiRouter.get('/monitoring/karma-status', requireAnalystAuth, async (_req: AuthRequest, res: Response) => {
+  try {
+    const status = await getKarmaRuntimeStatus();
+    res.json(status);
+  } catch (err) {
+    console.error('Error en GET /api/monitoring/karma-status:', err);
+    res.status(500).json({ error: 'Error consultando estado de Fanpage Karma.' });
+  }
+});
+
+apiRouter.post('/monitoring/karma-settings', requireAnalystAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const intervalRaw = Number(req.body?.interval_minutes);
+    if (Number.isFinite(intervalRaw) && intervalRaw >= 5 && intervalRaw <= 1440) {
+      await setSetting('karma_interval_minutes', String(Math.round(intervalRaw)));
+      await startKarmaScheduler();
+    }
+    if (typeof req.body?.default_test_profile === 'string') {
+      await setSetting('karma_test_profile', req.body.default_test_profile.trim().slice(0, 120));
+    }
+    if (typeof req.body?.default_test_network === 'string') {
+      await setSetting('karma_test_network', req.body.default_test_network.trim().slice(0, 40));
+    }
+    await addAuditLog({
+      actor_role: req.analystRole || 'Analista',
+      action: 'UPDATE_KARMA_SETTINGS',
+      entity_type: 'settings',
+      entity_id: 'fanpage_karma',
+      details: `Configuración Fanpage Karma actualizada (intervalo ${Math.round(intervalRaw || 60)} min).`,
+      ip_address: getClientIp(req),
+    });
+    const status = await getKarmaRuntimeStatus();
+    res.json({ ok: true, status });
+  } catch (err) {
+    console.error('Error en POST /api/monitoring/karma-settings:', err);
+    res.status(500).json({ error: 'Error guardando configuración de Fanpage Karma.' });
+  }
+});
+
+apiRouter.post('/monitoring/test-karma-connection', requireAnalystAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const profileId = typeof req.body?.profile_id === 'string' ? req.body.profile_id.trim() : undefined;
+    const network = typeof req.body?.network === 'string' ? req.body.network.trim() : undefined;
+    const period = typeof req.body?.period === 'string' ? req.body.period.trim() : undefined;
+    const result = await testFanpageKarmaConnection({ profileId, network, period });
+    await addAuditLog({
+      actor_role: req.analystRole || 'Analista',
+      action: 'TEST_FANPAGE_KARMA_CONNECTION',
+      entity_type: 'sync',
+      entity_id: result.profile_id,
+      details: result.message,
+      ip_address: getClientIp(req),
+    });
+    res.json(result);
+  } catch (err) {
+    console.error('Error en POST /api/monitoring/test-karma-connection:', err);
+    res.status(500).json({ error: 'Error validando conexión con Fanpage Karma.' });
+  }
+});
+
 apiRouter.post('/monitoring/sync-karma', requireAnalystAuth, async (req: AuthRequest, res: Response) => {
   try {
     if (typeof req.body?.interval_minutes === 'number' && req.body.interval_minutes >= 5) {
@@ -833,12 +896,20 @@ async function bootstrap() {
     app.get('*', sendSpaIndex);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Proyecto 4 servidor ejecutándose en http://0.0.0.0:${PORT} (raíz / y subruta /mira/)`);
   });
+
+  const shutdown = () => {
+    closeDb();
+    server.close(() => process.exit(0));
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 }
 
 bootstrap().catch((err) => {
   console.error('Error fatal al iniciar servidor:', err);
+  closeDb();
   process.exit(1);
 });

@@ -43,16 +43,33 @@ function getSupabase(): SupabaseClient | null {
   return supabaseClient;
 }
 
-function getSqlite(): DatabaseSync {
-  if (!sqliteDb) {
-    const dataDir = path.resolve(process.cwd(), 'data');
-    if (!fs.existsSync(dataDir)) {
-      fs.mkdirSync(dataDir, { recursive: true });
+function removeCorruptSqliteFiles(dbPath: string): void {
+  const stamp = Date.now();
+  for (const suffix of ['', '-wal', '-shm']) {
+    const file = `${dbPath}${suffix}`;
+    if (fs.existsSync(file)) {
+      try {
+        if (suffix === '') {
+          fs.renameSync(file, `${dbPath}.corrupt.${stamp}`);
+        } else {
+          fs.unlinkSync(file);
+        }
+      } catch {
+        try {
+          fs.unlinkSync(file);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
     }
-    const dbPath = path.join(dataDir, 'proyecto4.sqlite');
-    sqliteDb = new DatabaseSync(dbPath);
-    sqliteDb.exec(`
-      PRAGMA journal_mode = WAL;
+  }
+}
+
+function initSqliteSchema(db: DatabaseSync): void {
+  db.exec(`
+      PRAGMA journal_mode = DELETE;
+      PRAGMA synchronous = FULL;
+      PRAGMA busy_timeout = 5000;
       PRAGMA foreign_keys = ON;
 
       CREATE TABLE IF NOT EXISTS accounts (
@@ -192,17 +209,53 @@ function getSqlite(): DatabaseSync {
     `);
 
     try {
-      sqliteDb.exec("ALTER TABLE posts ADD COLUMN source_media TEXT NOT NULL DEFAULT 'Redes Sociales'");
+      db.exec("ALTER TABLE posts ADD COLUMN source_media TEXT NOT NULL DEFAULT 'Redes Sociales'");
     } catch {
       // Column already exists
     }
     try {
-      sqliteDb.exec("ALTER TABLE accounts ADD COLUMN feed_url TEXT NOT NULL DEFAULT ''");
+      db.exec("ALTER TABLE accounts ADD COLUMN feed_url TEXT NOT NULL DEFAULT ''");
     } catch {
       // Column already exists
     }
+}
+
+function getSqlite(): DatabaseSync {
+  if (!sqliteDb) {
+    const dataDir = path.resolve(process.cwd(), 'data');
+    if (!fs.existsSync(dataDir)) {
+      fs.mkdirSync(dataDir, { recursive: true });
+    }
+    const dbPath = path.join(dataDir, 'proyecto4.sqlite');
+    try {
+      const candidate = new DatabaseSync(dbPath);
+      const check = candidate.prepare('PRAGMA quick_check').get() as { quick_check?: string } | undefined;
+      if (check?.quick_check !== 'ok') {
+        candidate.close();
+        throw new Error('SQLite quick_check failed');
+      }
+      initSqliteSchema(candidate);
+      sqliteDb = candidate;
+    } catch (err) {
+      console.warn('Base SQLite dañada o bloqueada; regenerando base limpia:', err instanceof Error ? err.message : err);
+      removeCorruptSqliteFiles(dbPath);
+      const fresh = new DatabaseSync(dbPath);
+      initSqliteSchema(fresh);
+      sqliteDb = fresh;
+    }
   }
   return sqliteDb;
+}
+
+export function closeDb(): void {
+  if (sqliteDb) {
+    try {
+      sqliteDb.close();
+    } catch {
+      // ignore close error
+    }
+    sqliteDb = null;
+  }
 }
 
 export function getStorageEngine(): StorageEngine {

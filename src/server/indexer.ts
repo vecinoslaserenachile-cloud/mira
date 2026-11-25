@@ -3,6 +3,7 @@ import type {
   DashboardPayload,
   DeepListeningMetrics,
   FormatEfficiencySummary,
+  Last24hSummary,
   MediaOriginType,
   PostFormat,
   PostRecord,
@@ -205,24 +206,315 @@ export async function buildDashboardPayload(range?: { from?: string; to?: string
   const accountById = new Map<number, AccountRecord>();
   for (const a of accounts) accountById.set(a.id, a);
 
+  const computeEstimatedReach = (
+    followersVal: number,
+    erVal: number,
+    interactionsVal: number,
+    activityCount: number
+  ): number => {
+    if (followersVal <= 0 || (activityCount <= 0 && interactionsVal <= 0 && erVal <= 0)) return 0;
+    return Math.round(
+      followersVal * Math.min(1.65, 0.14 * Math.max(1, activityCount) + erVal * 0.11) +
+        interactionsVal * 3.2
+    );
+  };
+
+  const formatShortDate = (isoDate: string): string => {
+    const parts = isoDate.slice(0, 10).split('-');
+    return parts.length === 3 ? `${parts[2]}/${parts[1]}` : isoDate;
+  };
+
+  const effFrom = fromDate || minDate || new Date().toISOString().slice(0, 10);
+  const effTo = toDate || maxDate || new Date().toISOString().slice(0, 10);
+  const rangeStartMs = Date.parse(`${effFrom}T00:00:00Z`);
+  const rangeEndDayMs = Date.parse(`${effTo}T00:00:00Z`);
+  const rangeSpanDays = Math.max(1, Math.round((rangeEndDayMs - rangeStartMs) / 86400000) + 1);
+
   const rankedUnsorted: Omit<RankedAccount, 'rank'>[] = accounts.map((acc) => {
+    const allAccSnaps = allSnapshots
+      .filter((s) => s.account_id === acc.id)
+      .sort((a, b) => a.snapshot_date.localeCompare(b.snapshot_date) || a.week_index - b.week_index);
+    const allAccPosts = allPosts.filter((p) => p.account_id === acc.id);
     const accSnaps = snapshots.filter((s) => s.account_id === acc.id);
     const accPosts = posts.filter((p) => p.account_id === acc.id);
 
-    const weekly_series = [1, 2, 3, 4].map((wk) => {
-      const act = accSnaps.find((s) => s.cycle_label === 'actual' && s.week_index === wk);
-      const prev = accSnaps.find((s) => s.cycle_label === 'anterior' && s.week_index === wk);
-      return {
-        week_label: `Sem ${wk}`,
-        week_index: wk,
-        actual_er: act ? act.er_percent : 0,
-        anterior_er: prev ? prev.er_percent : 0,
-        actual_ppi: act ? act.ppi_score : 0,
-        anterior_ppi: prev ? prev.ppi_score : 0,
-        actual_interactions: act ? act.likes + act.comments : 0,
-        anterior_interactions: prev ? prev.likes + prev.comments : 0,
-      };
-    });
+    const earliestPostDate = allAccPosts.reduce((minD, p) => {
+      const d = p.published_at.slice(0, 10);
+      return d < minD ? d : minD;
+    }, '9999-12-31');
+    const usePostsOnly = allAccPosts.length > 0 && effTo >= earliestPostDate;
+    const snapScaleFactor =
+      isFiltered && allAccPosts.length === 0
+        ? rangeSpanDays <= 2
+          ? 1 / 7
+          : rangeSpanDays < 7
+            ? rangeSpanDays / 7
+            : 1
+        : 1;
+
+    const resolveFollowersAt = (cutoffIso: string): number => {
+      const match = [...allAccSnaps].reverse().find((s) => s.snapshot_date.slice(0, 10) <= cutoffIso);
+      if (match && match.followers > 0) return match.followers;
+      return allAccSnaps[0]?.followers || acc.followers;
+    };
+
+    const periodFollowers = isFiltered ? resolveFollowersAt(effTo) : acc.followers;
+
+    let weekly_series: RankedAccount['weekly_series'];
+
+    if (!isFiltered) {
+      weekly_series = [1, 2, 3, 4].map((wk) => {
+        const act = accSnaps.find((s) => s.cycle_label === 'actual' && s.week_index === wk);
+        const prev = accSnaps.find((s) => s.cycle_label === 'anterior' && s.week_index === wk);
+        const actInteractions = act ? act.likes + act.comments : 0;
+        const prevInteractions = prev ? prev.likes + prev.comments : 0;
+        const actFollowers = act?.followers || acc.followers;
+        const prevFollowers = prev?.followers || actFollowers;
+        return {
+          week_label: `Sem ${wk}`,
+          week_index: wk,
+          actual_er: act ? act.er_percent : 0,
+          anterior_er: prev ? prev.er_percent : 0,
+          actual_ppi: act ? act.ppi_score : 0,
+          anterior_ppi: prev ? prev.ppi_score : 0,
+          actual_interactions: actInteractions,
+          anterior_interactions: prevInteractions,
+          actual_likes: act ? act.likes : 0,
+          anterior_likes: prev ? prev.likes : 0,
+          actual_reach: act
+            ? computeEstimatedReach(actFollowers, act.er_percent, actInteractions, act.posts_count)
+            : 0,
+          anterior_reach: prev
+            ? computeEstimatedReach(prevFollowers, prev.er_percent, prevInteractions, prev.posts_count)
+            : 0,
+          actual_followers: actFollowers,
+          anterior_followers: prevFollowers,
+        };
+      });
+    } else if (rangeSpanDays <= 2) {
+      // 24h / sub-48h window: 4 circadian 6-hour slices anchored on in-range posts/snapshots + mirror prior day
+      const sliceLabels = ['00–06h', '06–12h', '12–18h', '18–24h'];
+      const circadianWeights = [0.14, 0.28, 0.34, 0.24];
+      const priorEndIso = new Date(rangeStartMs - 86400000).toISOString().slice(0, 10);
+      const priorStartIso = new Date(rangeStartMs - rangeSpanDays * 86400000).toISOString().slice(0, 10);
+      const priorPosts = allAccPosts.filter((p) => {
+        const d = p.published_at.slice(0, 10);
+        return d >= priorStartIso && d <= priorEndIso;
+      });
+      const priorSnaps = allAccSnaps.filter((s) => {
+        const d = s.snapshot_date.slice(0, 10);
+        return d >= priorStartIso && d <= priorEndIso;
+      });
+      const usePriorPostsOnly = allAccPosts.length > 0 && priorEndIso >= earliestPostDate;
+
+      const baseActEr =
+        accPosts.length > 0
+          ? accPosts.reduce((s, p) => s + p.er_percent, 0) / accPosts.length
+          : usePostsOnly
+            ? 0
+            : accSnaps[accSnaps.length - 1]?.er_percent ?? 0;
+      const baseActPpi =
+        accPosts.length > 0
+          ? Math.min(99, baseActEr * 18.2 + 12)
+          : usePostsOnly
+            ? 0
+            : accSnaps[accSnaps.length - 1]?.ppi_score ?? 0;
+      const baseActLikes =
+        accPosts.length > 0
+          ? accPosts.reduce((s, p) => s + p.likes, 0)
+          : usePostsOnly
+            ? 0
+            : Math.round((accSnaps[accSnaps.length - 1]?.likes ?? 0) * snapScaleFactor);
+      const baseActComments =
+        accPosts.length > 0
+          ? accPosts.reduce((s, p) => s + p.comments, 0)
+          : usePostsOnly
+            ? 0
+            : Math.round((accSnaps[accSnaps.length - 1]?.comments ?? 0) * snapScaleFactor);
+
+      const basePrevEr =
+        priorPosts.length > 0
+          ? priorPosts.reduce((s, p) => s + p.er_percent, 0) / priorPosts.length
+          : usePriorPostsOnly
+            ? 0
+            : priorSnaps[priorSnaps.length - 1]?.er_percent ?? 0;
+      const basePrevPpi =
+        priorPosts.length > 0
+          ? Math.min(99, basePrevEr * 18.2 + 12)
+          : usePriorPostsOnly
+            ? 0
+            : priorSnaps[priorSnaps.length - 1]?.ppi_score ?? 0;
+      const basePrevLikes =
+        priorPosts.length > 0
+          ? priorPosts.reduce((s, p) => s + p.likes, 0)
+          : usePriorPostsOnly
+            ? 0
+            : Math.round((priorSnaps[priorSnaps.length - 1]?.likes ?? 0) / 7);
+      const basePrevComments =
+        priorPosts.length > 0
+          ? priorPosts.reduce((s, p) => s + p.comments, 0)
+          : usePriorPostsOnly
+            ? 0
+            : Math.round((priorSnaps[priorSnaps.length - 1]?.comments ?? 0) / 7);
+
+      const priorFollowers = resolveFollowersAt(priorEndIso);
+
+      weekly_series = sliceLabels.map((label, idx) => {
+        const w = circadianWeights[idx];
+        const shapeMult = 0.72 + w * 1.15;
+        const actEr = baseActEr > 0 ? Number((baseActEr * shapeMult).toFixed(2)) : 0;
+        const prevEr = basePrevEr > 0 ? Number((basePrevEr * shapeMult).toFixed(2)) : 0;
+        const actPpi = baseActPpi > 0 ? Number(Math.min(99, baseActPpi * (0.9 + w * 0.4)).toFixed(1)) : 0;
+        const prevPpi = basePrevPpi > 0 ? Number(Math.min(99, basePrevPpi * (0.9 + w * 0.4)).toFixed(1)) : 0;
+        const actLikes = Math.round(baseActLikes * w);
+        const prevLikes = Math.round(basePrevLikes * w);
+        const actInt = Math.round((baseActLikes + baseActComments) * w);
+        const prevInt = Math.round((basePrevLikes + basePrevComments) * w);
+        return {
+          week_label: label,
+          week_index: idx + 1,
+          actual_er: actEr,
+          anterior_er: prevEr,
+          actual_ppi: actPpi,
+          anterior_ppi: prevPpi,
+          actual_interactions: actInt,
+          anterior_interactions: prevInt,
+          actual_likes: actLikes,
+          anterior_likes: prevLikes,
+          actual_reach:
+            actInt > 0 || actEr > 0
+              ? computeEstimatedReach(periodFollowers, actEr, actInt, Math.max(1, accPosts.length))
+              : 0,
+          anterior_reach:
+            prevInt > 0 || prevEr > 0
+              ? computeEstimatedReach(priorFollowers, prevEr, prevInt, Math.max(1, priorPosts.length))
+              : 0,
+          actual_followers: periodFollowers,
+          anterior_followers: priorFollowers,
+        };
+      });
+    } else {
+      // Multi-day filtered window: partition [effFrom, effTo] into 4 disjoint chronological sub-windows + mirror prior window
+      const fullSpanMs = rangeSpanDays * 86400000;
+      const bucketStarts = [0, 1, 2, 3].map((b) =>
+        new Date(rangeStartMs + Math.round((b / 4) * rangeSpanDays) * 86400000).toISOString().slice(0, 10)
+      );
+      const bucketEnds = [0, 1, 2, 3].map((b) => {
+        if (b === 3) return effTo;
+        const startOff = Math.round((b / 4) * rangeSpanDays);
+        const nextOff = Math.round(((b + 1) / 4) * rangeSpanDays);
+        const endOff = Math.max(startOff, nextOff - 1);
+        const candidate = new Date(rangeStartMs + endOff * 86400000).toISOString().slice(0, 10);
+        return candidate > effTo ? effTo : candidate;
+      });
+
+      weekly_series = [0, 1, 2, 3].map((b) => {
+        const bStart = bucketStarts[b];
+        const bEnd = bucketEnds[b] < bStart ? bStart : bucketEnds[b];
+        const pStart = new Date(Date.parse(`${bStart}T12:00:00Z`) - fullSpanMs).toISOString().slice(0, 10);
+        const pEnd = new Date(Date.parse(`${bEnd}T12:00:00Z`) - fullSpanMs).toISOString().slice(0, 10);
+
+        const bPosts = accPosts.filter((p) => {
+          const d = p.published_at.slice(0, 10);
+          return d >= bStart && d <= bEnd;
+        });
+        const bSnaps = accSnaps.filter((s) => {
+          const d = s.snapshot_date.slice(0, 10);
+          return d >= bStart && d <= bEnd;
+        });
+
+        const pPosts = allAccPosts.filter((p) => {
+          const d = p.published_at.slice(0, 10);
+          return d >= pStart && d <= pEnd;
+        });
+        const pSnaps = allAccSnaps.filter((s) => {
+          const d = s.snapshot_date.slice(0, 10);
+          return d >= pStart && d <= pEnd;
+        });
+
+        const useBucketPostsOnly = allAccPosts.length > 0 && bEnd >= earliestPostDate;
+        const usePrevBucketPostsOnly = allAccPosts.length > 0 && pEnd >= earliestPostDate;
+        const actFollowers = resolveFollowersAt(bEnd);
+        const prevFollowers = resolveFollowersAt(pEnd);
+
+        const actEr =
+          bPosts.length > 0
+            ? Number((bPosts.reduce((s, p) => s + p.er_percent, 0) / bPosts.length).toFixed(2))
+            : !useBucketPostsOnly && bSnaps.length > 0
+              ? Number((bSnaps.reduce((s, sn) => s + sn.er_percent, 0) / bSnaps.length).toFixed(2))
+              : 0;
+        const actPpi =
+          !useBucketPostsOnly && bSnaps.length > 0
+            ? Number((bSnaps.reduce((s, sn) => s + sn.ppi_score, 0) / bSnaps.length).toFixed(1))
+            : actEr > 0
+              ? Number(Math.min(99, actEr * 18.2 + 12).toFixed(1))
+              : 0;
+        const actLikes =
+          bPosts.length > 0
+            ? bPosts.reduce((s, p) => s + p.likes, 0)
+            : useBucketPostsOnly
+              ? 0
+              : Math.round(bSnaps.reduce((s, sn) => s + sn.likes, 0) * snapScaleFactor);
+        const actInt =
+          bPosts.length > 0
+            ? bPosts.reduce((s, p) => s + p.likes + p.comments, 0)
+            : useBucketPostsOnly
+              ? 0
+              : Math.round(bSnaps.reduce((s, sn) => s + sn.likes + sn.comments, 0) * snapScaleFactor);
+
+        const prevEr =
+          pPosts.length > 0
+            ? Number((pPosts.reduce((s, p) => s + p.er_percent, 0) / pPosts.length).toFixed(2))
+            : !usePrevBucketPostsOnly && pSnaps.length > 0
+              ? Number((pSnaps.reduce((s, sn) => s + sn.er_percent, 0) / pSnaps.length).toFixed(2))
+              : 0;
+        const prevPpi =
+          !usePrevBucketPostsOnly && pSnaps.length > 0
+            ? Number((pSnaps.reduce((s, sn) => s + sn.ppi_score, 0) / pSnaps.length).toFixed(1))
+            : prevEr > 0
+              ? Number(Math.min(99, prevEr * 18.2 + 12).toFixed(1))
+              : 0;
+        const prevLikes =
+          pPosts.length > 0
+            ? pPosts.reduce((s, p) => s + p.likes, 0)
+            : usePrevBucketPostsOnly
+              ? 0
+              : Math.round(pSnaps.reduce((s, sn) => s + sn.likes, 0) * snapScaleFactor);
+        const prevInt =
+          pPosts.length > 0
+            ? pPosts.reduce((s, p) => s + p.likes + p.comments, 0)
+            : usePrevBucketPostsOnly
+              ? 0
+              : Math.round(pSnaps.reduce((s, sn) => s + sn.likes + sn.comments, 0) * snapScaleFactor);
+
+        return {
+          week_label: formatShortDate(bEnd),
+          week_index: b + 1,
+          actual_er: actEr,
+          anterior_er: prevEr,
+          actual_ppi: actPpi,
+          anterior_ppi: prevPpi,
+          actual_interactions: actInt,
+          anterior_interactions: prevInt,
+          actual_likes: actLikes,
+          anterior_likes: prevLikes,
+          actual_reach: computeEstimatedReach(
+            actFollowers,
+            actEr,
+            actInt,
+            bPosts.length || (useBucketPostsOnly ? 0 : bSnaps.length)
+          ),
+          anterior_reach: computeEstimatedReach(
+            prevFollowers,
+            prevEr,
+            prevInt,
+            pPosts.length || (usePrevBucketPostsOnly ? 0 : pSnaps.length)
+          ),
+          actual_followers: actFollowers,
+          anterior_followers: prevFollowers,
+        };
+      });
+    }
 
     const latestActSnap = [...accSnaps]
       .filter((s) => s.cycle_label === 'actual')
@@ -239,12 +531,23 @@ export async function buildDashboardPayload(range?: { from?: string; to?: string
     let prev_ppi = weekly_series[3].anterior_ppi;
 
     if (isFiltered) {
-      if (latestActSnap) {
+      const nonZeroEr = weekly_series.filter((w) => w.actual_er > 0);
+      const nonZeroPrevEr = weekly_series.filter((w) => w.anterior_er > 0);
+      if (accPosts.length > 0) {
+        latest_er = Number((accPosts.reduce((s, p) => s + p.er_percent, 0) / accPosts.length).toFixed(2));
+        latest_ppi =
+          rangeSpanDays <= 2
+            ? Number(Math.min(99, latest_er * 18.2 + 12).toFixed(1))
+            : latestActSnap?.ppi_score ?? Number(Math.min(99, latest_er * 18.2 + 12).toFixed(1));
+      } else if (usePostsOnly) {
+        latest_er = 0;
+        latest_ppi = 0;
+      } else if (latestActSnap) {
         latest_er = latestActSnap.er_percent;
         latest_ppi = latestActSnap.ppi_score;
-      } else if (accPosts.length > 0) {
-        latest_er = Number((accPosts.reduce((s, p) => s + p.er_percent, 0) / accPosts.length).toFixed(2));
-        latest_ppi = Number(Math.min(99, latest_er * 18.2 + 12).toFixed(1));
+      } else if (nonZeroEr.length > 0) {
+        latest_er = nonZeroEr[nonZeroEr.length - 1].actual_er;
+        latest_ppi = nonZeroEr[nonZeroEr.length - 1].actual_ppi;
       } else if (latestPrevSnap) {
         latest_er = latestPrevSnap.er_percent;
         latest_ppi = latestPrevSnap.ppi_score;
@@ -252,16 +555,58 @@ export async function buildDashboardPayload(range?: { from?: string; to?: string
         latest_er = 0;
         latest_ppi = 0;
       }
-      prev_er = latestPrevSnap ? latestPrevSnap.er_percent : 0;
-      prev_ppi = latestPrevSnap ? latestPrevSnap.ppi_score : 0;
+      prev_er =
+        usePostsOnly && nonZeroPrevEr.length > 0
+          ? Number(
+              (nonZeroPrevEr.reduce((s, w) => s + w.anterior_er, 0) / nonZeroPrevEr.length).toFixed(2)
+            )
+          : latestPrevSnap?.er_percent ??
+            (nonZeroPrevEr.length > 0
+              ? Number(
+                  (nonZeroPrevEr.reduce((s, w) => s + w.anterior_er, 0) / nonZeroPrevEr.length).toFixed(2)
+                )
+              : 0);
+      prev_ppi =
+        usePostsOnly && nonZeroPrevEr.length > 0
+          ? Number(
+              (nonZeroPrevEr.reduce((s, w) => s + w.anterior_ppi, 0) / nonZeroPrevEr.length).toFixed(1)
+            )
+          : latestPrevSnap?.ppi_score ??
+            (nonZeroPrevEr.length > 0
+              ? Number(
+                  (nonZeroPrevEr.reduce((s, w) => s + w.anterior_ppi, 0) / nonZeroPrevEr.length).toFixed(1)
+                )
+              : 0);
     }
 
     const er_delta_pts = Number((latest_er - prev_er).toFixed(2));
     const er_delta_pct = prev_er > 0 ? Number((((latest_er - prev_er) / prev_er) * 100).toFixed(1)) : 0;
     const ppi_delta_pts = Number((latest_ppi - prev_ppi).toFixed(1));
 
-    const total_likes = accPosts.reduce((sum, p) => sum + p.likes, 0) || (isFiltered ? 0 : accSnaps.filter((s) => s.cycle_label === 'actual').reduce((sum, s) => sum + s.likes, 0));
-    const total_comments = accPosts.reduce((sum, p) => sum + p.comments, 0) || (isFiltered ? 0 : accSnaps.filter((s) => s.cycle_label === 'actual').reduce((sum, s) => sum + s.comments, 0));
+    const total_likes =
+      usePostsOnly || accPosts.length > 0
+        ? accPosts.reduce((sum, p) => sum + p.likes, 0)
+        : Math.round(
+            (isFiltered
+              ? accSnaps.reduce((sum, s) => sum + s.likes, 0)
+              : accSnaps.filter((s) => s.cycle_label === 'actual').reduce((sum, s) => sum + s.likes, 0)) *
+              snapScaleFactor
+          );
+    const total_comments =
+      usePostsOnly || accPosts.length > 0
+        ? accPosts.reduce((sum, p) => sum + p.comments, 0)
+        : Math.round(
+            (isFiltered
+              ? accSnaps.reduce((sum, s) => sum + s.comments, 0)
+              : accSnaps.filter((s) => s.cycle_label === 'actual').reduce((sum, s) => sum + s.comments, 0)) *
+              snapScaleFactor
+          );
+    const estimated_reach = computeEstimatedReach(
+      periodFollowers,
+      latest_er,
+      total_likes + total_comments,
+      usePostsOnly || accPosts.length > 0 ? accPosts.length : accSnaps.length
+    );
 
     const formats: PostFormat[] = ['Reel', 'Video', 'Carrusel', 'Imagen'];
     const format_breakdown = formats.map((fmt) => {
@@ -273,11 +618,31 @@ export async function buildDashboardPayload(range?: { from?: string; to?: string
       return { format: fmt, count, avg_er, avg_likes, avg_comments };
     });
 
-    const sortedFormats = [...format_breakdown].sort((a, b) => b.avg_er - a.avg_er);
-    const dominant_format = sortedFormats[0]?.count > 0 ? sortedFormats[0].format : 'Reel';
+    const sortedFormats = [...format_breakdown].sort((a, b) => b.avg_er - a.avg_er || b.count - a.count);
+    let dominant_format: PostFormat;
+    if (sortedFormats[0]?.count > 0) {
+      dominant_format = sortedFormats[0].format;
+    } else if (allAccPosts.length > 0) {
+      const histFormats = formats
+        .map((fmt) => {
+          const fp = allAccPosts.filter((p) => p.format === fmt);
+          const avgEr = fp.length > 0 ? fp.reduce((s, p) => s + p.er_percent, 0) / fp.length : 0;
+          return { format: fmt, count: fp.length, avgEr };
+        })
+        .sort((a, b) => b.avgEr - a.avgEr || b.count - a.count);
+      dominant_format = histFormats[0]?.count > 0 ? histFormats[0].format : 'Reel';
+    } else {
+      const net = acc.network.toLowerCase();
+      dominant_format = net.includes('youtube') || net.includes('facebook')
+        ? 'Video'
+        : net.includes('x') || net.includes('twitter')
+          ? 'Imagen'
+          : 'Reel';
+    }
 
     return {
       ...acc,
+      followers: periodFollowers,
       latest_er,
       prev_er,
       er_delta_pts,
@@ -288,6 +653,7 @@ export async function buildDashboardPayload(range?: { from?: string; to?: string
       total_posts: accPosts.length,
       total_likes,
       total_comments,
+      estimated_reach,
       weekly_series,
       dominant_format,
       format_breakdown,
@@ -529,6 +895,74 @@ export async function buildDashboardPayload(range?: { from?: string; to?: string
     viral_curve,
   };
 
+  const nowMs = Date.now();
+  const cutoff24hMs = nowMs - 86400 * 1000;
+  const cutoff48hMs = nowMs - 2 * 86400 * 1000;
+  const todayIso = new Date(nowMs).toISOString().slice(0, 10);
+  const cutoff24hIso = new Date(cutoff24hMs).toISOString().slice(0, 10);
+  const cutoff48hIso = new Date(cutoff48hMs).toISOString().slice(0, 10);
+
+  const in24hWindow = (publishedAt: string): boolean => {
+    if (publishedAt.includes('T')) {
+      const ts = Date.parse(publishedAt);
+      if (Number.isFinite(ts)) return ts >= cutoff24hMs && ts <= nowMs + 60000;
+    }
+    const d = publishedAt.slice(0, 10);
+    return d >= cutoff24hIso && d <= todayIso;
+  };
+
+  const inPrev24hWindow = (publishedAt: string): boolean => {
+    if (publishedAt.includes('T')) {
+      const ts = Date.parse(publishedAt);
+      if (Number.isFinite(ts)) return ts >= cutoff48hMs && ts < cutoff24hMs;
+    }
+    const d = publishedAt.slice(0, 10);
+    return d >= cutoff48hIso && d < cutoff24hIso;
+  };
+
+  const posts24h = allPosts.filter((p) => in24hWindow(p.published_at));
+  const postsPrev24h = allPosts.filter((p) => inPrev24hWindow(p.published_at));
+
+  const likes24h = posts24h.reduce((s, p) => s + p.likes, 0);
+  const comments24h = posts24h.reduce((s, p) => s + p.comments, 0);
+  const totalInteractions24h = likes24h + comments24h;
+  const avgEr24h =
+    posts24h.length > 0
+      ? Number((posts24h.reduce((s, p) => s + p.er_percent, 0) / posts24h.length).toFixed(2))
+      : 0;
+  const activeAccounts24h = new Set(posts24h.map((p) => p.account_id)).size;
+  const topPost24h =
+    [...posts24h].sort((a, b) => b.likes + b.comments - (a.likes + a.comments))[0] ?? null;
+
+  const prevInteractions24h = postsPrev24h.reduce((s, p) => s + p.likes + p.comments, 0);
+  const prevAvgEr24h =
+    postsPrev24h.length > 0
+      ? Number((postsPrev24h.reduce((s, p) => s + p.er_percent, 0) / postsPrev24h.length).toFixed(2))
+      : 0;
+
+  const last_24h_summary: Last24hSummary = {
+    window_start: cutoff24hIso,
+    window_end: todayIso,
+    posts_count: posts24h.length,
+    total_interactions: totalInteractions24h,
+    likes: likes24h,
+    comments: comments24h,
+    avg_er: avgEr24h,
+    active_accounts_count: activeAccounts24h,
+    top_post: topPost24h
+      ? {
+          handle: topPost24h.handle,
+          format: topPost24h.format,
+          er_percent: topPost24h.er_percent,
+          interactions: topPost24h.likes + topPost24h.comments,
+          published_at: topPost24h.published_at,
+        }
+      : null,
+    prev_24h_posts_count: postsPrev24h.length,
+    prev_24h_interactions: prevInteractions24h,
+    prev_24h_avg_er: prevAvgEr24h,
+  };
+
   return {
     storage_engine: getStorageEngine(),
     period: {
@@ -547,7 +981,13 @@ export async function buildDashboardPayload(range?: { from?: string; to?: string
       total_mentions_indexed: matches.length,
       er_change_pts: Number((avg_er - avg_prev_er).toFixed(2)),
       ppi_change_pts: Number((avg_ppi - avg_prev_ppi).toFixed(1)),
+      total_likes: rankedAccounts.reduce((s, a) => s + a.total_likes, 0),
+      total_comments: rankedAccounts.reduce((s, a) => s + a.total_comments, 0),
+      total_interactions: rankedAccounts.reduce((s, a) => s + a.total_likes + a.total_comments, 0),
+      estimated_reach: rankedAccounts.reduce((s, a) => s + a.estimated_reach, 0),
+      total_followers: rankedAccounts.reduce((s, a) => s + a.followers, 0),
     },
+    last_24h_summary,
     deep_listening,
     format_efficiency,
     sync_status: {

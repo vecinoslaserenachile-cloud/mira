@@ -1,10 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   Bell,
   BellRing,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   Database,
   Download,
@@ -19,12 +21,14 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Save,
   ShieldCheck,
   Trash2,
   Upload,
   Users,
   Webhook,
   X,
+  XCircle,
 } from 'lucide-react';
 import type {
   AccountRecord,
@@ -33,6 +37,8 @@ import type {
   ApiErrorLogRecord,
   AuditLogRecord,
   DashboardPayload,
+  KarmaConnectionTestResult,
+  KarmaRuntimeStatus,
   TermMatchSummary,
   TermType,
 } from '../types/intel.ts';
@@ -150,7 +156,7 @@ export function TermsAndIngestDrawer({
   const [auditLogs, setAuditLogs] = useState<AuditLogRecord[]>([]);
   const [auditLoading, setAuditLoading] = useState(false);
 
-  // API Error logs & Fanpage Karma diagnostic tester
+  // API Error logs & Fanpage Karma credential/sync diagnostics
   const [errorLogs, setErrorLogs] = useState<ApiErrorLogRecord[]>([]);
   const [errorLoading, setErrorLoading] = useState(false);
   const [karmaDiag, setKarmaDiag] = useState<{
@@ -160,6 +166,11 @@ export function TermsAndIngestDrawer({
   } | null>(null);
   const [karmaTestProfile, setKarmaTestProfile] = useState('5978667527192576');
   const [karmaTestNetwork, setKarmaTestNetwork] = useState('facebook');
+  const [karmaStatus, setKarmaStatus] = useState<KarmaRuntimeStatus | null>(null);
+  const [karmaTestResult, setKarmaTestResult] = useState<KarmaConnectionTestResult | null>(null);
+  const [karmaTesting, setKarmaTesting] = useState(false);
+  const [karmaSavingSettings, setKarmaSavingSettings] = useState(false);
+  const [karmaSettingsLoaded, setKarmaSettingsLoaded] = useState(false);
 
   // Alert rules state
   const [alertAccountId, setAlertAccountId] = useState<number>(payload.accounts[0]?.id ?? 0);
@@ -187,7 +198,7 @@ export function TermsAndIngestDrawer({
       .catch(() => {});
   }, [open]);
 
-  const fetchErrorLogs = async () => {
+  const fetchErrorLogs = useCallback(async () => {
     if (!authToken) return;
     setErrorLoading(true);
     try {
@@ -202,7 +213,30 @@ export function TermsAndIngestDrawer({
     } finally {
       setErrorLoading(false);
     }
-  };
+  }, [authToken]);
+
+  const fetchKarmaStatus = useCallback(async () => {
+    if (!authToken) return;
+    try {
+      const resp = await fetch(apiUrl('/api/monitoring/karma-status'), {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (!resp.ok) return;
+      const d = (await resp.json()) as KarmaRuntimeStatus;
+      setKarmaStatus(d);
+      if (d.last_test) {
+        setKarmaTestResult((prev) => prev ?? d.last_test);
+      }
+      if (!karmaSettingsLoaded) {
+        if (d.interval_minutes) setKarmaInterval(d.interval_minutes);
+        if (d.default_test_profile) setKarmaTestProfile(d.default_test_profile);
+        if (d.default_test_network) setKarmaTestNetwork(d.default_test_network);
+        setKarmaSettingsLoaded(true);
+      }
+    } catch {
+      // ignore transient network failure
+    }
+  }, [authToken, karmaSettingsLoaded]);
 
   useEffect(() => {
     if (open && activeTab === 'audit' && authToken) {
@@ -219,7 +253,17 @@ export function TermsAndIngestDrawer({
     if (open && authToken && (activeTab === 'errors' || activeTab === 'ingest')) {
       void fetchErrorLogs();
     }
-  }, [open, activeTab, authToken]);
+  }, [open, activeTab, authToken, fetchErrorLogs]);
+
+  useEffect(() => {
+    if (!open || !authToken || activeTab !== 'ingest') return;
+    void fetchKarmaStatus();
+    const pollMs = karmaStatus?.in_progress || ingestBusy || karmaTesting ? 2000 : 5000;
+    const timer = window.setInterval(() => {
+      void fetchKarmaStatus();
+    }, pollMs);
+    return () => window.clearInterval(timer);
+  }, [open, activeTab, authToken, fetchKarmaStatus, karmaStatus?.in_progress, ingestBusy, karmaTesting]);
 
   useEffect(() => {
     if (selectedTermDetail) {
@@ -583,9 +627,67 @@ export function TermsAndIngestDrawer({
       });
       const data = await resp.json();
       setIngestFeedback(data.message || 'Sincronización finalizada.');
-      await Promise.all([onRefreshDashboard(), fetchErrorLogs()]);
+      await Promise.all([onRefreshDashboard(), fetchErrorLogs(), fetchKarmaStatus()]);
     } finally {
       setIngestBusy(false);
+    }
+  };
+
+  const handleTestKarmaConnection = async () => {
+    if (!authToken) return;
+    setKarmaTesting(true);
+    setIngestFeedback('');
+    try {
+      const resp = await fetch(apiUrl('/api/monitoring/test-karma-connection'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify({
+          profile_id: karmaTestProfile.trim() || undefined,
+          network: karmaTestNetwork,
+          period: activePeriod || undefined,
+        }),
+      });
+      const data = (await resp.json()) as KarmaConnectionTestResult & { error?: string };
+      if (!resp.ok && data.error) {
+        setIngestFeedback(data.error);
+      } else {
+        setKarmaTestResult(data);
+        setIngestFeedback(data.message);
+      }
+      await Promise.all([fetchKarmaStatus(), fetchErrorLogs()]);
+    } catch {
+      setIngestFeedback('No se pudo completar el test de conexión con el servidor.');
+    } finally {
+      setKarmaTesting(false);
+    }
+  };
+
+  const handleSaveKarmaSettings = async () => {
+    if (!authToken) return;
+    setKarmaSavingSettings(true);
+    setIngestFeedback('');
+    try {
+      const resp = await fetch(apiUrl('/api/monitoring/karma-settings'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify({
+          interval_minutes: Math.max(5, Math.min(1440, Math.round(karmaInterval || 60))),
+          default_test_profile: karmaTestProfile.trim(),
+          default_test_network: karmaTestNetwork,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        setIngestFeedback(data.error || 'No se pudo guardar la configuración.');
+      } else {
+        if (data.status) setKarmaStatus(data.status as KarmaRuntimeStatus);
+        setIngestFeedback('Parámetros operativos y frecuencia de sincronización guardados.');
+        await onRefreshDashboard();
+      }
+    } catch {
+      setIngestFeedback('Error de red guardando la configuración.');
+    } finally {
+      setKarmaSavingSettings(false);
     }
   };
 
@@ -846,7 +948,7 @@ export function TermsAndIngestDrawer({
               activeTab === 'ingest' ? 'bg-cyan-400/15 text-cyan-300 border border-cyan-400/40' : 'text-slate-400 hover:text-white'
             }`}
           >
-            Ingesta Gratuita ($0)
+            Ingesta
           </button>
           <button
             type="button"
@@ -1509,6 +1611,311 @@ export function TermsAndIngestDrawer({
                 </div>
               )}
 
+              {/* Fanpage Karma Credentials, Connection Validator & Real-Time Sync Monitor */}
+              <div className="rounded-xl bg-[#070D1B] border border-cyan-500/35 p-5 space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div>
+                    <div className="flex items-center gap-2 text-cyan-300 text-sm font-semibold">
+                      <KeyRound className="w-4 h-4" />
+                      Configuración de Credenciales y Validación · Fanpage Karma API
+                    </div>
+                    <p className="text-xs text-slate-400 mt-1 max-w-2xl">
+                      La clave API se gestiona de forma segura desde los <strong>Secrets del servidor</strong> (<span className="font-mono text-slate-300">FANPAGE_KARMA_API_KEY</span>) y se valida mediante el proxy seguro del backend sin exponerse en el navegador.
+                    </p>
+                  </div>
+
+                  {/* Live Sync Status Pill */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {karmaStatus?.in_progress || ingestBusy ? (
+                      <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-400/15 border border-amber-400/45 text-amber-200 text-xs font-semibold">
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        Sincronizando en curso...
+                      </span>
+                    ) : (karmaStatus?.key_present ?? payload.sync_status.fanpage_karma_configured) ? (
+                      <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-xs font-semibold">
+                        <Activity className="w-3.5 h-3.5" />
+                        Conectado · Programado cada {karmaStatus?.interval_minutes ?? karmaInterval} min
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 text-xs font-medium">
+                        <Clock className="w-3.5 h-3.5" />
+                        Modo sin API (Canales $0 activos)
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Read-Only Secrets Presence Badges */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div className="rounded-lg bg-[#0D162B] border border-slate-800 px-3.5 py-2.5 flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-[11px] font-mono text-slate-400">FANPAGE_KARMA_API_KEY</div>
+                      <div className="text-xs text-slate-200 mt-0.5">Credencial protegida en Secrets del entorno</div>
+                    </div>
+                    <span
+                      className={`px-2.5 py-1 rounded border font-mono text-[11px] font-semibold whitespace-nowrap ${
+                        (karmaStatus?.key_present ?? payload.sync_status.fanpage_karma_configured)
+                          ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                          : 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                      }`}
+                    >
+                      {(karmaStatus?.key_present ?? payload.sync_status.fanpage_karma_configured)
+                        ? 'CONFIGURADA EN SECRETS'
+                        : 'NO DETECTADA'}
+                    </span>
+                  </div>
+
+                  <div className="rounded-lg bg-[#0D162B] border border-slate-800 px-3.5 py-2.5 flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-[11px] font-mono text-slate-400">FANPAGE_KARMA_PROFILE_IDS</div>
+                      <div className="text-xs text-slate-200 mt-0.5">Origen de perfiles objetivo para monitoreo</div>
+                    </div>
+                    <span
+                      className={`px-2.5 py-1 rounded border font-mono text-[11px] font-semibold whitespace-nowrap ${
+                        (karmaStatus?.profile_ids_env_present ?? karmaDiag?.fanpage_karma_profiles_present)
+                          ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-300'
+                          : 'bg-slate-800 border-slate-700 text-slate-300'
+                      }`}
+                    >
+                      {(karmaStatus?.profile_ids_env_present ?? karmaDiag?.fanpage_karma_profiles_present)
+                        ? 'DEFINIDOS EN SECRETS'
+                        : 'AUTO DESDE CUENTAS BD'}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Operational Test & Sync Controls */}
+                <div className="rounded-lg bg-[#0D162B] border border-slate-800 p-3.5 space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                    <div className="sm:col-span-3">
+                      <label className="block text-[11px] text-slate-400 mb-1">Red Fanpage Karma</label>
+                      <select
+                        value={karmaTestNetwork}
+                        onChange={(e) => setKarmaTestNetwork(e.target.value)}
+                        className="w-full rounded-lg bg-[#070D1B] border border-slate-700 px-2.5 py-2 text-xs text-white focus:outline-none focus:border-cyan-400"
+                      >
+                        <option value="instagram">instagram</option>
+                        <option value="facebook">facebook</option>
+                        <option value="youtube">youtube</option>
+                        <option value="twitter">twitter</option>
+                        <option value="tiktok">tiktok</option>
+                        <option value="linkedin">linkedin</option>
+                      </select>
+                    </div>
+
+                    <div className="sm:col-span-5">
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        Perfil / ID de página de prueba (ej. miradiols o 5978667527192576)
+                      </label>
+                      <input
+                        type="text"
+                        value={karmaTestProfile}
+                        onChange={(e) => setKarmaTestProfile(e.target.value)}
+                        placeholder="miradiols o ID numérico de página"
+                        className="w-full rounded-lg bg-[#070D1B] border border-slate-700 px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-cyan-400"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-4">
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        Intervalo de sincronización automática (minutos)
+                      </label>
+                      <input
+                        type="number"
+                        min={5}
+                        max={1440}
+                        value={karmaInterval}
+                        onChange={(e) => setKarmaInterval(Number(e.target.value))}
+                        className="w-full rounded-lg bg-[#070D1B] border border-slate-700 px-3 py-2 text-xs text-white font-mono focus:outline-none focus:border-cyan-400"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                    <button
+                      type="button"
+                      disabled={karmaTesting || ingestBusy}
+                      onClick={handleTestKarmaConnection}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-cyan-400 text-[#070D1B] text-xs font-bold hover:bg-cyan-300 disabled:opacity-50 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${karmaTesting ? 'animate-spin' : ''}`} />
+                      {karmaTesting ? 'Validando conexión...' : 'Validar Clave API (Test de Conexión)'}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={karmaSavingSettings || ingestBusy}
+                      onClick={handleSaveKarmaSettings}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#070D1B] border border-slate-700 text-xs font-medium text-slate-200 hover:border-cyan-400 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Save className="w-3.5 h-3.5 text-cyan-300" />
+                      {karmaSavingSettings ? 'Guardando...' : 'Guardar Config'}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={ingestBusy || karmaTesting}
+                      onClick={() => handleKarmaSync()}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-400/15 border border-emerald-400/45 text-emerald-200 text-xs font-semibold hover:bg-emerald-400/25 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      Sincronizar Ahora
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('errors')}
+                      className="ml-auto inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-rose-500/10 border border-rose-500/35 text-rose-200 text-xs hover:bg-rose-500/20 cursor-pointer"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                      Ver Log de Errores{errorLogs.length > 0 ? ` (${errorLogs.length})` : ''}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Connection Test Diagnostic Result */}
+                {karmaTestResult && (
+                  <div
+                    className={`rounded-lg border p-3.5 space-y-2 text-xs ${
+                      karmaTestResult.ok
+                        ? 'bg-emerald-500/10 border-emerald-500/40'
+                        : karmaTestResult.token_valid
+                          ? 'bg-amber-500/10 border-amber-500/40'
+                          : 'bg-rose-500/10 border-rose-500/40'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border font-mono text-[11px] font-bold ${
+                            karmaTestResult.token_valid
+                              ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                              : 'bg-rose-500/20 border-rose-500/40 text-rose-300'
+                          }`}
+                        >
+                          {karmaTestResult.token_valid ? (
+                            <CheckCircle2 className="w-3 h-3" />
+                          ) : (
+                            <XCircle className="w-3 h-3" />
+                          )}
+                          Clave API: {karmaTestResult.token_valid ? 'VÁLIDA' : 'INVÁLIDA / AUSENTE'}
+                        </span>
+
+                        <span
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border font-mono text-[11px] font-bold ${
+                            karmaTestResult.profile_valid
+                              ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
+                              : 'bg-amber-500/20 border-amber-500/40 text-amber-200'
+                          }`}
+                        >
+                          Perfil ({karmaTestResult.network}/{karmaTestResult.profile_id}):{' '}
+                          {karmaTestResult.profile_valid ? 'VÁLIDO' : 'NO VÁLIDO'}
+                        </span>
+
+                        <span className="px-2 py-0.5 rounded bg-[#070D1B] border border-slate-700 font-mono text-[11px] text-slate-200">
+                          {karmaTestResult.http_status > 0 ? `HTTP ${karmaTestResult.http_status}` : 'SIN RESPUESTA'} ·{' '}
+                          {karmaTestResult.latency_ms} ms
+                        </span>
+                      </div>
+
+                      <span className="text-[11px] font-mono text-slate-400">
+                        {new Date(karmaTestResult.checked_at).toLocaleString('es-419')}
+                      </span>
+                    </div>
+
+                    <p className="text-slate-100 leading-relaxed">{karmaTestResult.message}</p>
+
+                    <div className="text-[11px] font-mono text-slate-400 break-all">
+                      Endpoint: <span className="text-slate-300">{karmaTestResult.endpoint}</span>
+                    </div>
+
+                    {karmaTestResult.raw_excerpt && (
+                      <pre className="rounded-lg bg-[#070D1B] border border-slate-800 p-2.5 text-[11px] font-mono text-slate-300 overflow-x-auto whitespace-pre-wrap break-all">
+                        {karmaTestResult.raw_excerpt}
+                      </pre>
+                    )}
+                  </div>
+                )}
+
+                {/* Real-Time Synchronization Monitor */}
+                <div className="rounded-lg bg-[#0D162B] border border-slate-800 p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                      <Activity className="w-4 h-4 text-cyan-300" />
+                      Estado de la Sincronización en Tiempo Real
+                    </div>
+                    <span className="text-[11px] font-mono text-slate-400">
+                      Actualización automática cada {karmaStatus?.in_progress || ingestBusy || karmaTesting ? '2 s' : '5 s'}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                    <div className="rounded-lg bg-[#070D1B] border border-slate-800/90 p-2.5">
+                      <div className="text-[11px] text-slate-400">Última sincronización</div>
+                      <div className="font-mono text-slate-200 mt-0.5">
+                        {karmaStatus?.last_karma_sync_at || payload.sync_status.last_karma_sync_at
+                          ? new Date(
+                              (karmaStatus?.last_karma_sync_at || payload.sync_status.last_karma_sync_at) as string
+                            ).toLocaleString('es-419')
+                          : 'Sin ejecuciones completadas'}
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg bg-[#070D1B] border border-slate-800/90 p-2.5">
+                      <div className="text-[11px] text-slate-400">Último código HTTP / Registros</div>
+                      <div className="font-mono text-slate-200 mt-0.5">
+                        {karmaStatus?.last_http_status
+                          ? `HTTP ${karmaStatus.last_http_status} · ${karmaStatus.last_records_processed} registros`
+                          : `${karmaStatus?.last_records_processed ?? 0} registros`}
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg bg-[#070D1B] border border-slate-800/90 p-2.5">
+                      <div className="text-[11px] text-slate-400">Filtro Período Activo</div>
+                      <div className="font-mono text-cyan-300 mt-0.5">
+                        {activePeriod ? activePeriod.replace('_', ' → ') : 'Últimos registros disponibles'}
+                      </div>
+                    </div>
+                  </div>
+
+                  {karmaStatus?.last_message && (
+                    <div className="text-xs text-slate-300 bg-[#070D1B] border border-slate-800/90 rounded-lg px-3 py-2">
+                      {karmaStatus.last_message}
+                    </div>
+                  )}
+
+                  {karmaStatus && karmaStatus.recent_runs.length > 0 && (
+                    <div className="space-y-1 pt-1">
+                      <div className="text-[11px] font-medium text-slate-400">Últimas ejecuciones de Fanpage Karma:</div>
+                      {karmaStatus.recent_runs.slice(0, 3).map((run) => (
+                        <div
+                          key={run.id}
+                          className="flex flex-wrap items-center justify-between gap-2 text-[11px] py-1 border-b border-slate-800/60 last:border-b-0"
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span
+                              className={`px-1.5 py-0.5 rounded font-mono uppercase text-[10px] ${
+                                run.status === 'success'
+                                  ? 'bg-emerald-500/15 text-emerald-300'
+                                  : run.status === 'warning'
+                                    ? 'bg-amber-500/15 text-amber-300'
+                                    : 'bg-rose-500/15 text-rose-300'
+                              }`}
+                            >
+                              {run.status}
+                            </span>
+                            <span className="text-slate-300 truncate">{run.details}</span>
+                          </div>
+                          <span className="font-mono text-slate-400 tabular-nums whitespace-nowrap">
+                            {run.records_processed} reg · {new Date(run.created_at).toLocaleString('es-419')}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
                 {/* Channel 1: Escucha Abierta Gratuita ($0) */}
                 <div className="rounded-xl bg-[#070D1B] border border-emerald-500/35 p-4 flex flex-col justify-between gap-4">
@@ -1567,45 +1974,6 @@ export function TermsAndIngestDrawer({
                     >
                       Sincronizar Fuentes Abiertas ($0)
                     </button>
-
-                    <details open={payload.sync_status.fanpage_karma_configured} className="rounded-lg bg-[#0D162B] border border-slate-800 p-2.5 text-[11px] text-slate-400">
-                      <summary className="cursor-pointer text-slate-300 font-medium">
-                        Fanpage Karma API ({payload.sync_status.fanpage_karma_configured ? 'Clave detectada en Secrets' : 'Opcional'})
-                      </summary>
-                      <div className="mt-2.5 space-y-2">
-                        <div className="flex justify-between">
-                          <span>Estado API:</span>
-                          <span className={payload.sync_status.fanpage_karma_configured ? 'text-emerald-400 font-semibold' : 'text-slate-400'}>
-                            {payload.sync_status.fanpage_karma_configured ? 'Configurada en Secrets' : 'Opcional (plan Free usa Canal 3)'}
-                          </span>
-                        </div>
-                        <input
-                          type="number"
-                          min={5}
-                          max={1440}
-                          value={karmaInterval}
-                          onChange={(e) => setKarmaInterval(Number(e.target.value))}
-                          className="w-full rounded bg-[#070D1B] border border-slate-700 px-2 py-1 text-xs text-white font-mono"
-                        />
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            disabled={ingestBusy}
-                            onClick={() => handleKarmaSync()}
-                            className="flex-1 py-1.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs cursor-pointer"
-                          >
-                            Probar API Fanpage Karma
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setActiveTab('errors')}
-                            className="px-2.5 py-1.5 rounded bg-rose-500/15 border border-rose-500/35 text-rose-200 text-xs hover:bg-rose-500/25 cursor-pointer whitespace-nowrap"
-                          >
-                            Log de Errores{errorLogs.length > 0 ? ` (${errorLogs.length})` : ''}
-                          </button>
-                        </div>
-                      </div>
-                    </details>
                   </div>
                 </div>
 
