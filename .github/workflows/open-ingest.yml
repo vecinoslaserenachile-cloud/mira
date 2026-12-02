@@ -1,0 +1,35 @@
+name: MIRA Open-Source Social & Press Ingest
+
+on:
+  schedule:
+    - cron: '15 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Modo de ingesta abierta (all | rss | instagram | ytdlp)'
+        required: true
+        default: 'rss'
+
+jobs:
+  open-ingest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install open-source collectors
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r scripts/requirements-open-ingest.txt
+
+      - name: Run MIRA open-source ingest pipeline
+        env:
+          MIRA_API_KEY: ${{ secrets.MIRA_API_KEY }}
+          IG_SESSION_USER: ${{ secrets.IG_SESSION_USER }}
+        run: |
+          python scripts/open_ingest.py --mode "${{ github.event.inputs.mode || 'all' }}" --max-posts 2
