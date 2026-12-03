@@ -64,12 +64,12 @@ RSS_FEEDS = [
 
 def load_actors() -> list[dict[str, Any]]:
     actors: list[dict[str, Any]] = []
-    if ACTORS_JSON.exists():
-        data = json.loads(ACTORS_JSON.read_text(encoding="utf-8"))
-        actors.extend(data.get("uniqueActors", []))
-    elif DASHBOARD_JSON.exists():
+    if DASHBOARD_JSON.exists():
         data = json.loads(DASHBOARD_JSON.read_text(encoding="utf-8"))
         actors.extend(data.get("accounts", []))
+    elif ACTORS_JSON.exists():
+        data = json.loads(ACTORS_JSON.read_text(encoding="utf-8"))
+        actors.extend(data.get("uniqueActors", []))
     return actors
 
 
@@ -112,6 +112,59 @@ def collect_rss(max_per_feed: int = 8) -> list[dict[str, Any]]:
     return items
 
 
+def collect_instagram_meta_api(actors: list[dict[str, Any]], max_posts: int = 3, limit_actors: int = 0) -> list[dict[str, Any]]:
+    token = os.environ.get("META_ACCESS_TOKEN", "").strip()
+    ig_user_id = os.environ.get("META_IG_USER_ID", "").strip()
+    if not token or not ig_user_id:
+        print("[Meta API] META_ACCESS_TOKEN o META_IG_USER_ID no definidos; omitiendo.")
+        return []
+
+    ig_actors = [
+        a for a in actors
+        if str(a.get("network", "INSTAGRAM")).upper() == "INSTAGRAM" and a.get("handle")
+    ]
+    if limit_actors > 0:
+        ig_actors = ig_actors[:limit_actors]
+
+    items: list[dict[str, Any]] = []
+    for actor in ig_actors:
+        handle = str(actor["handle"]).lstrip("@").strip()
+        if not handle:
+            continue
+        fields = f"business_discovery.username({handle}){{followers_count,media.limit({max_posts}){{id,caption,like_count,comments_count,media_type,media_url,thumbnail_url,permalink,timestamp}}}}"
+        url = f"https://graph.facebook.com/v21.0/{ig_user_id}"
+        try:
+            res = requests.get(url, params={"fields": fields, "access_token": token}, timeout=15)
+            data = res.json()
+            media_list = data.get("business_discovery", {}).get("media", {}).get("data", [])
+            if not res.ok or not isinstance(media_list, list):
+                err_msg = data.get("error", {}).get("message", f"HTTP {res.status_code}")
+                print(f"[Meta API] @{handle} omitido ({err_msg})")
+                continue
+            for m in media_list:
+                caption = (m.get("caption") or "").strip()
+                if not caption:
+                    continue
+                m_type = str(m.get("media_type") or "").upper()
+                fmt = "Reel" if m_type == "VIDEO" else "Carrusel" if m_type == "CAROUSEL_ALBUM" else "Imagen"
+                items.append({
+                    "handle": f"@{handle}",
+                    "published_at": str(m.get("timestamp") or "")[:10] or datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                    "format": fmt,
+                    "source_media": "Redes Sociales",
+                    "caption": caption[:900],
+                    "post_url": str(m.get("permalink") or ""),
+                    "image_url": str(m.get("thumbnail_url") or m.get("media_url") or ""),
+                    "likes": int(m.get("like_count") or 0),
+                    "comments": int(m.get("comments_count") or 0),
+                    "source_channel": "meta_graph_api",
+                })
+            time.sleep(0.25)
+        except Exception as exc:
+            print(f"[Meta API] @{handle} error ({exc})")
+    return items
+
+
 def collect_instagram(actors: list[dict[str, Any]], max_posts: int = 2, limit_actors: int = 0) -> list[dict[str, Any]]:
     try:
         import instaloader  # type: ignore
@@ -131,9 +184,12 @@ def collect_instagram(actors: list[dict[str, Any]], max_posts: int = 2, limit_ac
 
     ig_user = os.environ.get("IG_SESSION_USER", "").strip()
     ig_session_file = os.environ.get("IG_SESSION_FILE", "").strip()
-    if ig_user and ig_session_file and Path(ig_session_file).exists():
+    if ig_user:
         try:
-            loader.load_session_from_file(ig_user, ig_session_file)
+            if ig_session_file and Path(ig_session_file).exists():
+                loader.load_session_from_file(ig_user, ig_session_file)
+            else:
+                loader.load_session_from_file(ig_user)
             print(f"[IG] Sesión cargada para @{ig_user}")
         except Exception as exc:
             print(f"[IG] No se pudo cargar sesión: {exc}")
@@ -236,7 +292,7 @@ def push_to_mira(endpoint: str, api_key: str, items: list[dict[str, Any]]) -> No
         print("[MIRA] 0 items para enviar.")
         return
 
-    chunk_size = 100
+    chunk_size = 25
     for i in range(0, len(items), chunk_size):
         chunk = items[i : i + chunk_size]
         res = requests.post(
@@ -246,23 +302,45 @@ def push_to_mira(endpoint: str, api_key: str, items: list[dict[str, Any]]) -> No
                 "x-api-key": api_key,
             },
             json={"mode": "batch", "items": chunk},
-            timeout=30,
+            timeout=60,
         )
         print(f"[MIRA] Lote {i // chunk_size + 1}: HTTP {res.status_code} -> {res.text[:300]}")
         res.raise_for_status()
 
 
+def filter_actors_by_universe(actors: list[dict[str, Any]], universe: str) -> list[dict[str, Any]]:
+    if not universe or universe == "all":
+        return actors
+    out: list[dict[str, Any]] = []
+    for a in actors:
+        cat = str(a.get("category", "")).lower()
+        if universe == "influencers" and ("influencer" in cat or "creador" in cat):
+            out.append(a)
+        elif universe == "servicios" and any(k in cat for k in ("servicios", "emergenc", "fiscalizaci", "seremi", "superintend")):
+            out.append(a)
+        elif universe == "parlamentarios" and any(k in cat for k in ("diputad", "senad", "parlament")):
+            out.append(a)
+        elif universe == "municipios" and any(k in cat for k in ("municipal", "alcald", "gobernador", "institucional")):
+            out.append(a)
+        elif universe == "medios" and not any(
+            k in cat for k in ("influencer", "creador", "servicios", "emergenc", "fiscalizaci", "seremi", "superintend", "diputad", "senad", "parlament", "municipal", "alcald", "gobernador", "institucional")
+        ):
+            out.append(a)
+    return out
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="MIRA Farito Open-Source Multi-Layer Collector")
-    parser.add_argument("--mode", choices=["all", "rss", "instagram", "ytdlp"], default="all")
+    parser.add_argument("--mode", choices=["all", "rss", "instagram", "meta", "ytdlp"], default="all")
+    parser.add_argument("--universe", choices=["all", "parlamentarios", "municipios", "medios", "influencers", "servicios"], default="all")
     parser.add_argument("--max-posts", type=int, default=2)
     parser.add_argument("--limit-actors", type=int, default=0)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--endpoint", default=DEFAULT_ENDPOINT)
     args = parser.parse_args()
 
-    actors = load_actors()
-    print(f"[MIRA Open Ingest] Actores cargados: {len(actors)} | modo={args.mode}")
+    actors = filter_actors_by_universe(load_actors(), args.universe)
+    print(f"[MIRA Open Ingest] Actores cargados: {len(actors)} | modo={args.mode} | universo={args.universe}")
 
     collected: list[dict[str, Any]] = []
     if args.mode in ("all", "rss"):
@@ -270,16 +348,30 @@ def main() -> int:
         print(f"[RSS] Recolectados: {len(rss_items)}")
         collected.extend(rss_items)
 
+    if args.mode == "meta":
+        meta_items = collect_instagram_meta_api(actors, max_posts=args.max_posts, limit_actors=args.limit_actors)
+        print(f"[Meta API] Recolectados: {len(meta_items)}")
+        collected.extend(meta_items)
+
     if args.mode in ("all", "instagram"):
-        ig_items = collect_instagram(actors, max_posts=args.max_posts, limit_actors=args.limit_actors)
-        print(f"[IG] Recolectados: {len(ig_items)}")
-        collected.extend(ig_items)
+        if os.environ.get("META_ACCESS_TOKEN") and os.environ.get("META_IG_USER_ID"):
+            meta_items = collect_instagram_meta_api(actors, max_posts=args.max_posts, limit_actors=args.limit_actors)
+            print(f"[Meta API] Recolectados: {len(meta_items)}")
+            collected.extend(meta_items)
+        else:
+            ig_items = collect_instagram(actors, max_posts=args.max_posts, limit_actors=args.limit_actors)
+            print(f"[IG] Recolectados: {len(ig_items)}")
+            collected.extend(ig_items)
 
     if args.mode in ("all", "ytdlp"):
         yt_targets = [
             ("@munilaserena", "https://www.youtube.com/@Munilaserena/videos"),
             ("@miradiols", "https://www.youtube.com/@MiRadioCL/videos"),
         ]
+        for a in actors:
+            tt = str(a.get("tiktok_handle") or "").strip().lstrip("@")
+            if tt:
+                yt_targets.append((str(a.get("handle") or f"@{tt}"), f"https://www.tiktok.com/@{tt}"))
         yt_items = collect_ytdlp_urls(yt_targets, max_posts=args.max_posts)
         print(f"[yt-dlp] Recolectados: {len(yt_items)}")
         collected.extend(yt_items)
@@ -291,7 +383,9 @@ def main() -> int:
         return 0
 
     api_key = os.environ.get("MIRA_API_KEY", "").strip()
-    if not api_key:
+    if (not api_key or api_key == "AQUI_TU_MIRA_LIVE") and (ROOT / "mira_live.txt").exists():
+        api_key = (ROOT / "mira_live.txt").read_text(encoding="utf-8").strip()
+    if not api_key or api_key == "AQUI_TU_MIRA_LIVE":
         print("ERROR: Define MIRA_API_KEY (desde mira.farito.cl -> API v1) para enviar a D1.", file=sys.stderr)
         return 1
 

@@ -31,5 +31,7 @@ jobs:
         env:
           MIRA_API_KEY: ${{ secrets.MIRA_API_KEY }}
           IG_SESSION_USER: ${{ secrets.IG_SESSION_USER }}
+          META_ACCESS_TOKEN: ${{ secrets.META_ACCESS_TOKEN }}
+          META_IG_USER_ID: ${{ secrets.META_IG_USER_ID }}
         run: |
           python scripts/open_ingest.py --mode "${{ github.event.inputs.mode || 'all' }}" --max-posts 2
