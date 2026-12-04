@@ -131,7 +131,12 @@ def collect_instagram_meta_api(actors: list[dict[str, Any]], max_posts: int = 3,
         handle = str(actor["handle"]).lstrip("@").strip()
         if not handle:
             continue
-        fields = f"business_discovery.username({handle}){{followers_count,media.limit({max_posts}){{id,caption,like_count,comments_count,media_type,media_url,thumbnail_url,permalink,timestamp}}}}"
+        high_freq = {
+            "daniela.laserena", "informateserena", "nicoveliz_rrss", "muni_laserena",
+            "vecinoslaserena2", "eldia.cl", "miradiols", "guayacancl", "tvnredcoquimbo", "laserena4",
+        }
+        effective_limit = max(max_posts, 30) if handle.lower() in high_freq else max(max_posts, 15)
+        fields = f"business_discovery.username({handle}){{followers_count,media.limit({effective_limit}){{id,caption,like_count,comments_count,media_type,media_url,thumbnail_url,permalink,timestamp}}}}"
         url = f"https://graph.facebook.com/v21.0/{ig_user_id}"
         try:
             res = requests.get(url, params={"fields": fields, "access_token": token}, timeout=15)
@@ -335,11 +340,15 @@ def main() -> int:
     parser.add_argument("--universe", choices=["all", "parlamentarios", "municipios", "medios", "influencers", "servicios"], default="all")
     parser.add_argument("--max-posts", type=int, default=2)
     parser.add_argument("--limit-actors", type=int, default=0)
+    parser.add_argument("--actors", default="", help="Lista separada por comas de handles especificos a sondear")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--endpoint", default=DEFAULT_ENDPOINT)
     args = parser.parse_args()
 
     actors = filter_actors_by_universe(load_actors(), args.universe)
+    if args.actors.strip():
+        wanted = {h.strip().lstrip("@").lower() for h in args.actors.split(",") if h.strip()}
+        actors = [a for a in actors if str(a.get("handle") or "").lstrip("@").lower() in wanted]
     print(f"[MIRA Open Ingest] Actores cargados: {len(actors)} | modo={args.mode} | universo={args.universe}")
 
     collected: list[dict[str, Any]] = []
