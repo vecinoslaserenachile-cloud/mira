@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Modo de ingesta abierta (all | rss | instagram | ytdlp)'
+        description: 'Modo de ingesta abierta (all | meta | rss | instagram | ytdlp)'
         required: true
-        default: 'rss'
+        default: 'all'
 
 jobs:
   open-ingest:
